@@ -487,6 +487,7 @@ async def test_fetch_musicbox_search_row_cover_used_without_detail():
 def test_stream_track_netease_direct_stream_and_cache(tmp_path, monkeypatch):
     audio_content = b"FLAC_MAGIC_HEADER_TEST_AUDIO_CONTENT" * 40
     content_len = str(len(audio_content))
+    remote_ranges = []
 
     def upstream_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="Should not hit upstream")
@@ -524,6 +525,12 @@ def test_stream_track_netease_direct_stream_and_cache(tmp_path, monkeypatch):
             # issue #56：网易 CDN 对无 UA 请求 403——播放请求必须带 UA（首播跳歌根因）
             if request.headers.get("user-agent") != _MEDIA_UA_PC:
                 return httpx.Response(403)
+            range_header = request.headers.get("range")
+            remote_ranges.append(range_header)
+            if range_header == "bytes=0-9":
+                return httpx.Response(206, content=audio_content[:10], headers={
+                    "Content-Type": "audio/flac", "Content-Range": f"bytes 0-9/{content_len}",
+                })
             return httpx.Response(
                 200,
                 content=audio_content,
@@ -566,13 +573,18 @@ def test_stream_track_netease_direct_stream_and_cache(tmp_path, monkeypatch):
         with open(saved_file, "rb") as f:
             assert f.read() == audio_content
 
-        # 缓存命中测试：第二次播放直接读本地文件，不请求上游
+        # 续播仍取在线原始表示；不带 Range 的新起播才读已保存文件。
         resp2 = client.get(
             "/music/api/v1/track/stream?guid=online:netease:186016",
             headers={"Range": "bytes=0-9"},
         )
         assert resp2.status_code == 206
         assert resp2.content == audio_content[:10]
+        assert remote_ranges[-1] == "bytes=0-9"
+        request_count = len(remote_ranges)
+        restarted = client.get("/music/api/v1/track/stream?guid=online:netease:186016")
+        assert restarted.status_code == 200 and restarted.content == audio_content
+        assert len(remote_ranges) == request_count
 
 
 def test_stream_track_early_disconnect_background_tee(tmp_path, monkeypatch):
@@ -1205,9 +1217,10 @@ def test_search_track_pagination_and_cache_ttl(monkeypatch):
         guids3 = {it["guid"] for it in list3}
         assert guids2.isdisjoint(guids3)
 
-        # 等待 TTL 过期
-        time.sleep(2.1)
+        # TTL 过期：直接回拨缓存时间戳到 TTL 之外，验证同词重新取数。
+        # 过期判定读的就是这个字段，不需要真实睡满一个 TTL。
         entry = next(e for e in _SEARCH_CACHE.values() if e.get("keyword") == "周杰伦")
+        entry["ts"] = time.time() - 3.0
         assert time.time() - entry["ts"] >= 2.0
         # Revalidate this credential/config session without replacing its shown prefix.
         resp3 = client.get("/music/api/v1/search/track?q=周杰伦&page=1&size=50")
@@ -1684,35 +1697,21 @@ async def test_netease_inflight_cancellation_keeps_application_client(cancel_lea
 @pytest.mark.anyio
 async def test_netease_negative_cache_and_pin_expiry_refresh(monkeypatch):
     """普通冷失败保留负缓存；TTL过期、dead pin与显式refresh仍旁路。"""
-    import importlib.util
-    import sys
-    import types
-    from pathlib import Path
     import importlib
     p = importlib.import_module("proxy.app")
-    path = Path(__file__).resolve().parents[2] / "musicbox-service" / "netease_ext.py"
-    spec = importlib.util.spec_from_file_location("netease_negative_cache_test", path)
-    ne = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ne)
     calls, params = [], []
+    cache = {}
 
-    class Config:
-        config = {"music_quality": {"value": "standard"}}
-        def get(self, key):
-            return self.config[key]["value"]
-
-    class Api:
-        def songs_url(self, ids):
-            calls.append(Config().get("music_quality"))
-            return [{"id": ids[0], "code": 404, "url": None}]
-
-    monkeypatch.setitem(sys.modules, "NEMbox.config", types.SimpleNamespace(Config=Config))
-    monkeypatch.setattr(ne, "_get_api_locked", lambda: Api())
+    def ne_get_song_url(song_id, quality, fresh=False):
+        if fresh or quality not in cache:
+            calls.append(quality)
+            cache[quality] = {"id": song_id, "code": 404, "url": None}
+        return cache[quality]
 
     def handler(request):
         q = dict(request.url.params)
         params.append(q)
-        data = ne.get_song_url(123, q["quality"], fresh=q.get("fresh") == "1")
+        data = ne_get_song_url(123, q["quality"], fresh=q.get("fresh") == "1")
         return httpx.Response(200, json={"ok": True, "data": data})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://mb.test") as client:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import httpx
@@ -16,6 +17,8 @@ from lxserver_client import (
     LxServerClient,
     extract_track_identifier,
     map_lxserver_song,
+    normalize_catalog_album,
+    normalize_catalog_artist,
     normalize_source,
     parse_interval_to_seconds,
     parse_size_bytes,
@@ -277,6 +280,117 @@ def test_map_lxserver_song_file_size_follows_display_container():
     # size 无法解析时留 0，不用别的档位顶替
     unknown = dict(raw, types=[{"type": "flac", "size": "??"}])
     assert map_lxserver_song(unknown)["file_size"] == 0
+
+
+def test_catalog_normalization_and_native_lxserver_contract():
+    """Issue #141：仅 tx/wy 暴露原生歌手/专辑契约，字段保留可跳转 ID。"""
+    artist = normalize_catalog_artist({
+        "id": "700", "name": "周杰伦", "picUrl": "http://pic/a.jpg",
+        "albumSize": 20, "musicSize": 300,
+    }, "tx")
+    assert artist == {
+        "source": "lx", "lx_source": "tx", "id": "700", "name": "周杰伦",
+        "pic_url": "http://pic/a.jpg", "alias": [], "album_count": 20, "track_count": 300,
+    }
+    album = normalize_catalog_album({
+        "id": "800", "name": "叶惠美", "artistName": "周杰伦", "artistId": "700",
+        "picUrl": "http://pic/al.jpg", "size": 10, "publishTime": "2003",
+    }, "wy")
+    assert album["lx_source"] == "wy"
+    assert album["artist_id"] == "700"
+    assert album["track_count"] == 10
+    assert normalize_catalog_artist({"id": "1", "name": "x"}, "kg") is None
+
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.path, dict(request.url.params)))
+        payload = {
+            "/api/music/search": {"list": [{"id": "700", "name": "周杰伦"}], "total": 1},
+            "/api/music/artistDetail": {"id": "700", "name": "周杰伦", "avatar": "http://pic/a.jpg"},
+            "/api/music/artistSongs": [{"name": "晴天", "singer": "周杰伦", "songmid": "100"}],
+            "/api/music/artistAlbums": {"list": [{"id": "800", "name": "叶惠美"}], "total": 1},
+            "/api/music/albumSongs": {"list": [{"name": "晴天", "singer": "周杰伦"}], "name": "叶惠美"},
+        }.get(request.url.path)
+        assert payload is not None
+        return httpx.Response(200, json=payload)
+
+    client = LxServerClient(base_url="http://test")
+
+    async def run():
+        client._client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://test")
+        try:
+            assert await client.search_catalog("周杰伦", "artist", "tx", page=2, limit=5)
+            assert await client.get_artist_detail("tx", "700")
+            assert await client.get_artist_songs("wy", "700", "time")
+            assert await client.get_artist_albums("tx", "700", page=2)
+            assert await client.get_album_songs("wy", "800")
+            with pytest.raises(ValueError):
+                await client.search_catalog("周杰伦", "artist", "kg")
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    assert calls == [
+        ("/api/music/search", {"name": "周杰伦", "source": "tx", "type": "singer",
+                               "page": "2", "limit": "5"}),
+        ("/api/music/artistDetail", {"source": "tx", "id": "700"}),
+        ("/api/music/artistSongs", {"source": "wy", "id": "700", "order": "time"}),
+        ("/api/music/artistAlbums", {"source": "tx", "id": "700", "page": "2"}),
+        ("/api/music/albumSongs", {"source": "wy", "id": "800"}),
+    ]
+
+
+@pytest.mark.parametrize("page,size,native_pages", [(2, 20, [1]), (3, 20, [1, 2]), (2, 55, [2, 3])])
+def test_catalog_artist_albums_translates_fixed_native_pages(monkeypatch, test_app_client, page, size, native_pages):
+    calls = []
+    upstream = LxServerClient(base_url="http://test")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/music/artistAlbums"
+        assert set(request.url.params) == {"source", "id", "page"}
+        native_page = int(request.url.params["page"])
+        calls.append(native_page)
+        start = (native_page - 1) * 50
+        return httpx.Response(200, json={"total": 110, "list": [
+            {"id": str(index), "name": f"专辑 {index}"} for index in range(start + 1, min(start + 50, 110) + 1)
+        ]})
+
+    upstream._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://test")
+    monkeypatch.setattr(lxapp, "LXSERVER", upstream)
+    response = test_app_client.get("/api/v1/catalog/artist/albums", params={
+        "source": "tx", "id": "700", "page": page, "limit": size,
+    })
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert calls == native_pages
+    assert data["total"] == 110
+    assert [int(row["id"]) for row in data["items"]] == list(range(
+        (page - 1) * size + 1, min(page * size, 110) + 1))
+
+
+@pytest.mark.parametrize("count,expected", [(None, None), (0, 0), ("1245", 1245), ("bad", None), (True, None)])
+def test_catalog_artist_preserves_unknown_count(count, expected):
+    row = normalize_catalog_artist({"id": "123", "name": "陈奕迅", "musicSize": count}, "wy")
+    assert row["track_count"] == expected
+
+
+@pytest.mark.parametrize("count,malformed,complete", [(0, False, True), (2, False, True), (100, False, False),
+                                                     (1, True, False)])
+def test_catalog_artist_tracks_marks_possible_truncation(monkeypatch, test_app_client, count, malformed, complete):
+    lxapp._CATALOG_CACHE.clear()
+    mock = LxServerClient(base_url="http://test")
+
+    async def songs(*args):
+        return [{"songmid": f"song-{index}", "name": "歌"} if not malformed else {} for index in range(count)]
+
+    monkeypatch.setattr(mock, "get_artist_songs", songs)
+    monkeypatch.setattr(lxapp, "LXSERVER", mock)
+    data = test_app_client.get("/api/v1/catalog/artist/tracks",
+                               params={"id": "test-artist", "source": "tx", "limit": 1}).json()
+    assert data["total"] == (0 if malformed else count)
+    assert data["complete"] is complete
 
 
 def test_map_lxserver_song_kuwo():
@@ -619,6 +733,40 @@ def test_song_list_search_client_rejects_bad_input_and_payloads():
         asyncio.run(_with(bad_payload, lambda: client.get_song_list_search("kw", "华语", 1)))
 
 
+def test_song_list_search_budget_covers_lock_wait():
+    client = LxServerClient(base_url="http://lxserver-test", timeout=30)
+
+    async def _run():
+        lock = client.song_list_lock("kw")
+        await lock.acquire()
+        started = time.monotonic()
+        try:
+            with pytest.raises(TimeoutError):
+                await client.get_song_list_search("kw", "华语", 1, timeout=0.2)
+            return time.monotonic() - started
+        finally:
+            lock.release()
+            await client.close()
+
+    assert asyncio.run(_run()) < 1.0
+
+
+def test_public_playlist_search_forwards_budget(test_app_client, fake_lx):
+    seen = {}
+
+    async def search(source, text, page=1, timeout=None):
+        seen["timeout"] = timeout
+        return {"list": [], "limit": 20, "total": 0}
+
+    fake_lx.get_song_list_search = search
+    fake_lx.normalize_public_playlist = LxServerClient.normalize_public_playlist
+    response = test_app_client.get("/api/v1/public-playlists", params={
+        "source": "kw", "channel": "search", "keyword": "华语", "page": 1, "timeout_s": 0.4,
+    })
+    assert response.status_code == 200
+    assert seen["timeout"] == pytest.approx(0.4)
+
+
 def test_public_playlist_search_maps_and_infers_more(test_app_client, fake_lx):
     async def search(source, text, page=1):
         if not text.strip():
@@ -729,6 +877,87 @@ def test_public_chart_stops_when_platform_repeats_page(test_app_client, fake_lx)
     assert calls == [1, 2]
 
 
+def _clear_chart_cover_caches(monkeypatch):
+    """榜单封面的缓存与冷却按用例隔离。"""
+    monkeypatch.setattr(lxapp, "_CHART_COVER_CACHE", {})
+    monkeypatch.setattr(lxapp, "_CHART_COVER_COOLDOWN", {})
+
+
+@pytest.fixture
+def summary_capable_lx(fake_lx):
+    """替身客户端补上摘要归一方法；洛雪榜单列表返回两个榜单。"""
+    def normalize(row, source, kind="playlist"):
+        return {"id": str(row.get("bangid") or row.get("id") or ""), "kind": kind, "source": source,
+                "name": row.get("name") or "", "cover_url": "", "track_count": 0,
+                "author": "", "description": "", "updated_at": 0}
+
+    fake_lx.normalize_public_playlist = normalize
+    async def boards(source="kg"):
+        return [
+            {"id": "kg__8888", "name": "TOP500", "bangid": "8888"},
+            {"id": "kg__6666", "name": "飙升榜", "bangid": "6666"},
+        ]
+
+    fake_lx.get_leaderboard_boards = boards
+    return fake_lx
+
+
+def test_public_chart_cover_returns_first_track_cover_and_caches(test_app_client, fake_lx, monkeypatch):
+    """榜单封面取第一页第一首带封面的歌曲；同榜再次请求命中缓存，不再访问 lxserver。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        calls.append((source, board_id, page, strict))
+        return [{"id": "lx:kg:1", "cover_url": ""}, {"id": "lx:kg:2", "cover_url": "http://img.test/kg2.jpg"}]
+
+    fake_lx.get_leaderboard_list = first_page
+    url = "/api/v1/public-playlists/8888/cover"
+    first = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    again = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "data": {"cover_url": "http://img.test/kg2.jpg"}}
+    assert again.json()["data"]["cover_url"] == "http://img.test/kg2.jpg"
+    assert calls == [("kg", "8888", 1, True)]
+
+
+def test_public_chart_cover_failure_cools_down_whole_source(test_app_client, fake_lx, monkeypatch):
+    """上游失败返回 502（不回显上游正文）；冷却期内同平台的其他榜单直接返回空地址。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def broken(source, board_id, page=1, *, strict=False):
+        calls.append(board_id)
+        raise RuntimeError("lxserver leaderboard list error 500")
+
+    fake_lx.get_leaderboard_list = broken
+    first = test_app_client.get("/api/v1/public-playlists/8888/cover", params={"source": "kg", "kind": "chart"})
+    second = test_app_client.get("/api/v1/public-playlists/6666/cover", params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 502
+    assert first.json() == {"ok": False, "error": "chart cover unavailable"}
+    assert second.status_code == 200 and second.json() == {"ok": True, "data": {"cover_url": ""}}
+    assert calls == ["8888"]
+
+
+def test_public_playlist_requests_emit_diag(summary_capable_lx, test_app_client, monkeypatch, caplog):
+    """公共歌单的摘要、曲目、封面请求各记一条诊断：来源、类型、耗时与结果。"""
+    _clear_chart_cover_caches(monkeypatch)
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        return [{"id": "lx:kg:1", "cover_url": "http://img.test/kg1.jpg"}] if page == 1 else []
+
+    summary_capable_lx.get_leaderboard_list = first_page
+    params = {"source": "kg", "kind": "chart"}
+    with caplog.at_level(logging.INFO, logger="fnmusic.lxmusic"):
+        assert test_app_client.get("/api/v1/public-playlists/8888", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/tracks", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/cover", params=params).status_code == 200
+    events = [r.message for r in caplog.records if r.message.startswith("[diag] public_")]
+    assert any(m.startswith("[diag] public_summary source=kg kind=chart") and "result=ok" in m for m in events)
+    assert any(m.startswith("[diag] public_tracks source=kg kind=chart") and "result=ok tracks=1" in m for m in events)
+    assert any(m.startswith("[diag] public_cover source=kg") and "result=hit" in m for m in events)
+
+
 def test_same_source_discovery_requests_are_serialized():
     active = 0
     overlapped = False
@@ -833,6 +1062,64 @@ def test_source_management_endpoints(test_app_client, fake_lx, tmp_path, monkeyp
     assert res.json()["ok"] is True
 
 
+def test_source_upload_replaces_same_name_source_and_reports_versions(
+    test_app_client, fake_lx, tmp_path, monkeypatch
+):
+    """同名源再次上传（issue #158）：面板路径要求就地更新，并回传新旧版本号。"""
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    seen = []
+
+    async def replace(filename, script, *, replace_existing=False):
+        seen.append(replace_existing)
+        return {"id": "音源.js", "metadata": {"name": "音源", "version": "1.1.0"},
+                "replaced": True, "previousVersion": "1.0.0", "running": True}
+
+    fake_lx.upload_custom_source = replace
+    lxapp._CHAIN_HEALTH["stale"] = {"fails": 9}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "音源1.1 .js", "script": "/*!\n * @name 音源\n * @version 1.1.0\n */\n"},
+    )
+    assert res.status_code == 200
+    assert seen == [True]
+    data = res.json()["data"]
+    assert data["url"] == f"file://{source_dir.as_posix()}/users/source/_open/音源.js"
+    assert data["meta"]["version"] == "1.1.0"
+    assert data["replaced"] is True
+    assert data["previous_version"] == "1.0.0"
+    assert data["running"] is True
+    # 脚本已换，旧脚本累积的失败熔断状态随之作废
+    assert not lxapp._CHAIN_HEALTH
+
+
+def test_source_upload_without_replace_keeps_chain_health(test_app_client, fake_lx, tmp_path, monkeypatch):
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    lxapp._CHAIN_HEALTH["kept"] = {"fails": 1}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "my_src.js", "script": "/*!\n * @name MyTest\n */\nconsole.log(1);"},
+    )
+    assert res.status_code == 200
+    assert "replaced" not in res.json()["data"]
+    assert "kept" in lxapp._CHAIN_HEALTH
+    lxapp._CHAIN_HEALTH.clear()
+
+
+def test_source_upload_replace_failure_says_original_is_kept(test_app_client, fake_lx):
+    async def fail(filename, script, *, replace_existing=False):
+        raise RuntimeError("替换同名源失败（source_process_stop_failed），已保留原版本")
+
+    fake_lx.upload_custom_source = fail
+    res = test_app_client.post(
+        "/api/v1/source/upload", json={"filename": "x.js", "script": "/* @name X */"})
+    assert res.status_code == 500
+    body = res.json()
+    assert body["ok"] is False and body["category"] == "download"
+    assert "已保留原版本" in body["error"]
+
+
 def test_source_set_activates_unknown_local_file_by_import(test_app_client, fake_lx, tmp_path):
     """旧数据卷路径（如 /data/lxmusic/uploads）不在 lxserver 列表时自动补导入再激活。"""
     script_path = tmp_path / "legacy_src.js"
@@ -855,7 +1142,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
     """连不上 lxserver 必须报服务不可用，而不是 download（换脚本无效，issue #78）。"""
     import httpx as _httpx
 
-    async def boom(filename, script_content):
+    async def boom(filename, script_content, **kwargs):
         raise _httpx.ConnectError("All connection attempts failed")
 
     fake_lx.upload_custom_source = boom
@@ -871,7 +1158,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
 def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_lx):
     """lxserver 可达但拒绝上传（如脚本不合法）：仍按 download/脚本问题归类。"""
 
-    async def reject(filename, script_content):
+    async def reject(filename, script_content, **kwargs):
         raise RuntimeError("脚本内容不合法")
 
     fake_lx.upload_custom_source = reject
@@ -879,6 +1166,7 @@ def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_
                                json={"filename": "x.js", "script": "/* @name X */"})
     assert res.status_code == 500
     assert res.json()["category"] == "download"
+    assert "脚本内容不合法" in res.json()["error"]
 
 
 def test_source_set_classifies_lxserver_unreachable(test_app_client, fake_lx):
@@ -1123,7 +1411,9 @@ def test_verify_source_json_format_guard():
 
 @pytest.mark.parametrize("stage", ["search", "resolve"])
 @pytest.mark.parametrize("failure", ["connect", 503, 500])
-def test_verify_real_client_search_resolve_failures(test_app_client, monkeypatch, stage, failure):
+def test_verify_real_client_search_resolve_failures(
+    test_app_client, source_runtime_stub, monkeypatch, stage, failure
+):
     import verify_source
     from lxserver_client import LxServerClient
 
@@ -1137,11 +1427,6 @@ def test_verify_real_client_search_resolve_failures(test_app_client, monkeypatch
             if failure == "connect":
                 raise httpx.ConnectError("internal offline", request=request)
             return httpx.Response(failure, json={"error": "upstream script failed"})
-        if path.endswith("/upload"):
-            return httpx.Response(200, json={"success": True, "id": "temp"})
-        if path.endswith("/list"):
-            return httpx.Response(200, json=[
-                {"id": "temp", "name": "X", "supportedSources": ["kw"]}])
         if path == "/api/music/search":
             return httpx.Response(200, json=[
                 {"name": "Song", "singer": "Artist", "songmid": "1", "source": "kw"}])
@@ -1159,9 +1444,31 @@ def test_verify_real_client_search_resolve_failures(test_app_client, monkeypatch
     async def no_wait(*args):
         pass
 
+    async def media_probe(_client, url, *_args, **_kwargs):
+        return True, url, "audio/mpeg", 1024
+
     monkeypatch.setattr(verify_source, "_new_temp_client", factory)
+    monkeypatch.setattr(
+        verify_source, "_new_temp_manager", lambda *_args, **_kwargs: source_runtime_stub
+    )
     monkeypatch.setattr(verify_source, "download_script", download)
     monkeypatch.setattr(verify_source.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(lxapp, "probe_url", media_probe)
+    if stage == "resolve":
+        request = httpx.Request("GET", "http://lx.test/api/music/url")
+        if failure == "connect":
+            error = httpx.ConnectError("internal offline", request=request)
+        elif failure == 503:
+            error = httpx.HTTPStatusError(
+                "service unavailable", request=request,
+                response=httpx.Response(503, request=request),
+            )
+        else:
+            error = httpx.HTTPStatusError(
+                "upstream failed", request=request,
+                response=httpx.Response(500, request=request),
+            )
+        source_runtime_stub.failures["resolve"] = error
     res = test_app_client.post("/api/v1/source/verify", json={"url": "https://external/x.js"})
     data = res.json()["data"]
     if failure == 500:
@@ -1172,8 +1479,12 @@ def test_verify_real_client_search_resolve_failures(test_app_client, monkeypatch
         assert res.status_code == 503
         assert data["category"] == "service_unavailable"
         assert data["stage"] == "lxmusic_to_lxserver"
-    assert failed_path in calls
-    assert "/api/custom-source/delete" in calls
+    if stage == "search":
+        assert failed_path in calls
+    else:
+        assert "/api/music/search" in calls
+    assert source_runtime_stub.close_calls == 1
+    assert source_runtime_stub.toggle_calls == [("temp.js", True)]
 
 
 def test_verify_external_download_failure_is_not_internal(test_app_client, monkeypatch):
@@ -1210,64 +1521,52 @@ def test_source_set_external_import_failure_is_not_internal(test_app_client, fak
     assert not fake_lx.toggle_calls
 
 
-@pytest.mark.parametrize("failure_stage", ["upload", "list", "toggle", "search", "resolve"])
-def test_verify_reports_unreachable_lxserver(test_app_client, tmp_path, monkeypatch, failure_stage):
-    """校验时连不上 lxserver：报 service_unavailable，不当成脚本问题（issue #78）。"""
-    import httpx as _httpx
+@pytest.mark.parametrize("failure_stage", ["upload", "enable", "search", "resolve"])
+def test_verify_distinguishes_metadata_and_source_process_failures(
+    test_app_client, fake_lx, source_runtime_stub, tmp_path, monkeypatch, failure_stage
+):
+    """元数据服务不可达报 503；临时源进程故障保留为 runtime 类。"""
     import verify_source
+    from source_runtime import SourceProcessUnavailable
 
-    closed = []
-    deleted = []
+    async def media_probe(_client, url, *_args, **_kwargs):
+        return True, url, "audio/mpeg", 1024
 
-    def fail(stage):
-        if failure_stage == stage:
-            raise _httpx.ConnectError("All connection attempts failed")
+    async def unavailable_search(*_args, **_kwargs):
+        raise httpx.ConnectError("All connection attempts failed")
 
-    class DeadClient:
-        """在各校验阶段断连，确保都不会退化成脚本 resolve 失败。"""
+    if failure_stage == "search":
+        monkeypatch.setattr(fake_lx, "search", unavailable_search)
+    elif failure_stage == "upload":
+        source_runtime_stub.failures["upload"] = SourceProcessUnavailable()
+    elif failure_stage == "enable":
+        source_runtime_stub.failures["enable"] = SourceProcessUnavailable()
+    else:
+        source_runtime_stub.failures["resolve"] = httpx.ConnectError(
+            "All connection attempts failed"
+        )
 
-        async def upload_custom_source(self, filename, script_content):
-            fail("upload")
-            return {"id": "temp"}
-
-        async def list_custom_sources(self):
-            fail("list")
-            return [{"id": "temp", "name": "X", "supportedSources": ["kw"]}]
-
-        async def toggle_custom_source(self, source_id, enabled):
-            fail("toggle")
-
-        async def search(self, *args, **kwargs):
-            fail("search")
-            return [{"id": "lx:kw:1"}]
-
-        def get_cached_song_info(self, *args):
-            return {"songmid": "1"}
-
-        async def get_music_url(self, *args, **kwargs):
-            fail("resolve")
-
-        async def delete_custom_source(self, source_id):
-            deleted.append(source_id)
-
-        async def close(self):
-            closed.append(True)
-
-    async def no_wait(*args):
-        pass
-
-    monkeypatch.setattr(verify_source, "_new_temp_client", lambda **kw: DeadClient())
-    monkeypatch.setattr(verify_source.asyncio, "sleep", no_wait)
+    monkeypatch.setattr(verify_source, "_new_temp_client", lambda **_kwargs: fake_lx)
+    monkeypatch.setattr(
+        verify_source, "_new_temp_manager", lambda *_args, **_kwargs: source_runtime_stub
+    )
+    monkeypatch.setattr(lxapp, "probe_url", media_probe)
     script = tmp_path / "x.js"
     script.write_text("/*!\n * @name X\n */\nconsole.log(1);", encoding="utf-8")
     res = test_app_client.post("/api/v1/source/verify", json={"url": f"file://{script}"})
-    assert closed == [True]
-    assert deleted == ([] if failure_stage == "upload" else ["temp"])
-    assert res.status_code == 503
     data = res.json()["data"]
-    assert data["category"] == "service_unavailable"
-    assert data["stage"] == "lxmusic_to_lxserver"
-    assert "lxserver 不可连接" in data["message"]
+    if failure_stage in ("search", "resolve"):
+        assert res.status_code == 503
+        assert data["category"] == "service_unavailable"
+        assert data["stage"] == "lxmusic_to_lxserver"
+        assert "lxserver 不可连接" in data["message"]
+    else:
+        assert res.status_code == 200
+        assert data["category"] == "runtime"
+        assert "source_process_unavailable" in data["message"]
+    assert source_runtime_stub.close_calls == 1
+    assert fake_lx.upload_calls == []
+    assert fake_lx.deleted_ids == []
 
 
 def test_source_set_http_url_activates_target(test_app_client, fake_lx):
@@ -2243,10 +2542,10 @@ def _spy_get_music_url(fake_lx, seen):
     original = fake_lx.get_music_url
 
     async def spy(song_info, quality="128k", exclude_api_sources=None, request_timeout=None,
-                  auto_switch_api_source=True):
+                  auto_switch_api_source=True, source_id=None):
         seen.append(dict(song_info))
         return await original(song_info, quality, exclude_api_sources, request_timeout,
-                              auto_switch_api_source)
+                              auto_switch_api_source, source_id=source_id)
 
     fake_lx.get_music_url = spy
 
@@ -2399,7 +2698,7 @@ def test_lx_timeouts_hot_reload_clears_negative_cache_and_circuit_breaker(tmp_pa
 async def test_slow_source_exceeds_default_resolver_timeout_then_succeeds_with_enlarged_timeout(fake_lx, monkeypatch, fresh_url_cache):
     """慢源解析超时保护：超出单次解析超时放弃/接力，调大参数后成功取链。"""
     async def slow_get_music_url(song_info, quality="128k", exclude_api_sources=None,
-                                 request_timeout=None, auto_switch_api_source=True):
+                                 request_timeout=None, auto_switch_api_source=True, source_id=None):
         fake_lx.url_timeouts.append(request_timeout)
         await asyncio.sleep(0.1)
         return {"url": "https://media.test/slow.mp3", "type": "128k", "sourceId": "source1"}
@@ -2451,3 +2750,32 @@ def test_track_url_endpoint_uses_hot_reloaded_timeouts(test_app_client, fake_lx,
         assert fake_lx.url_timeouts[-1] == 11.5
     finally:
         restore()
+
+
+def test_search_accepts_lxserver_v2_paged_payload():
+    """lxserver v2.2.0 起搜索响应是分页对象 {list, total, ...} 而非裸数组。
+
+    回归：按数组断言时真实 dict 响应被静默丢成空列表，LX 搜索永远 0 结果
+    （2026-11-16 NAS 实机 3.0.0-1 验证发现）。两种形态都必须返回歌曲。"""
+    song = {"name": "晴天", "singer": "周杰伦", "source": "kw", "songmid": "228908"}
+    payloads = [
+        {"list": [song], "total": 1, "allPage": 1, "pageSize": 20, "fetchedPages": 1},
+        [song],  # 旧版本/兼容实现仍直接返回数组
+    ]
+    for payload in payloads:
+        client = LxServerClient(base_url="http://test", timeout=5.0)
+
+        def handler(request, payload=payload):
+            return httpx.Response(200, json=payload)
+
+        async def run():
+            client._client = httpx.AsyncClient(
+                transport=httpx.MockTransport(handler), base_url="http://test")
+            try:
+                return await client.search("晴天", source="kw", limit=5)
+            finally:
+                await client.close()
+
+        items = asyncio.run(run())
+        assert len(items) == 1, f"payload form {type(payload).__name__} lost results"
+        assert items[0]["id"] == "lx:kw:228908"

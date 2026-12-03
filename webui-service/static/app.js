@@ -19,14 +19,24 @@ const APP_BASE = "/app/fnmusic-ext";
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-const PROVIDER_LABEL = { musicdl: "musicdl 聚合音源", musicbox: "网易云音乐盒子", lxmusic: "洛雪自定义源", none: "未配置" };
-const PROC_LABEL = { musicdl: "musicdl", musicbox: "musicbox", lxserver: "lxserver", lxmusic: "lxmusic", webui: "WebUI" };
+const PROVIDER_LABEL = { musicdl: "musicdl 聚合音源", netease: "网易云音乐", musicbox: "网易云音乐", lxmusic: "洛雪自定义源", none: "未配置" };
+const PROC_LABEL = { musicdl: "musicdl", netease: "netease", musicbox: "musicbox", lxserver: "lxserver", lxmusic: "lxmusic", webui: "WebUI" };
 
 let configValues = {};   // GET /api/config 的 values
 let configPresence = {}; // .env 显式存在的键（区分默认空与管理员清空）
 let configSchema = {};   // 旧后端缺新键时禁用对应控件且不提交未知键
+let currentConfigRevision = "";
+let userStorageStatus = null;
+let userStorageReady = false;
+let userStorageError = "";
+let savedUserDirs = {};
+let savedUserScans = {};
+let scanAdminPasswordConfigured = false;
+let scanAdminPasswordDirty = false;
+let scanAdminPasswordClear = false;
 let platforms = { enabled: [], registered: [] };
 let dirty = false;
+let editRevision = 0;
 let currentPage = "overview";
 let lxSourceListDirty = false; // 避免高级策略保存时重复触发原源列表的激活/校验流程
 const DOWNLOAD_LAYOUT_LABELS = {
@@ -40,6 +50,10 @@ let lxVerifiedUrl = null; // 已通过测试的 lx URL（保存时免二次校�
 let lxSourceList = [];    // 本地待保存配置；运行状态轮询不可覆盖 active
 let lxSourceOrder = [];   // 洛雪稳定源 ID 顺序；停用时保留历史位置
 let lxRuntimeSnapshot = null; // /api/status 的只读运行快照
+// CPU 异常按稳定源 ID 缓存：刷新失败时保留已知红标，只把当前读数降为未知。
+let lxCpuAlerts = new Map();
+let lxRuntimeStatusUnknown = false;
+let lxCpuHelpSourceId = "";
 const LX_STATE_LABEL = { unconfigured: "未配置", loading: "初始化中", ready: "可用", degraded: "部分可用", failed: "全部失败", unavailable: "服务不可用" };
 const LX_SOURCE_STATUS_LABEL = { success: "运行就绪", failed: "运行失败", loading: "初始化中", unknown: "运行状态未知" };
 let updateInfo = null;    // /api/update-check 结果（菜单红点 / NEW 标记 / 详情弹窗共用）
@@ -47,9 +61,17 @@ let publicSelection = [];
 let publicUsers = [];
 let publicUsersReady = false;
 let publicUsersSeq = 0;
+let musicUsersLoading = false;
+let musicUsersError = "";
+const NETEASE_RECIPIENTS_KEY = "FNMUSIC_NETEASE_PLAYLIST_USER_GUIDS";
+let neteaseRecipients = new Set();
+let neteaseRecipientsEdited = false;
 let publicUserGuid = "";
 let publicSelectionMap = {};
 const publicUserChanges = new Set();
+let publicSyncAll = false;
+let publicSharedSelection = [];
+let publicSharedChanged = false;
 let publicCapabilities = null;
 let publicState = {
   provider: "musicbox", channel: "charts", source: "netease", category: "", sort: "",
@@ -67,7 +89,7 @@ const MAX_PUBLIC_DETAIL_CONCURRENCY = 2;
 const publicDetailAbortControllers = new Set();
 const publicDetailInflight = new Map();
 let publicDetailRun = null;
-let publicDetailRunUser = "";
+let publicDetailRunTarget = "";
 let publicProcessSnapshot = null;
 
 async function api(path, options, timeoutMs = 0) {
@@ -115,26 +137,68 @@ const LLM_USAGE_PAGE_SIZE = 30;
 const usageNumber = (value) => Math.max(0, Number(value) || 0).toLocaleString();
 const usageDate = (value) => /^\d{8}$/.test(String(value || ""))
   ? `${String(value).slice(0, 4)}-${String(value).slice(4, 6)}-${String(value).slice(6, 8)}` : "未知";
+// 本段被独立前端测试整段摘出运行，转义工具必须自包含，不能依赖外部 escapeHtml。
+const usageEscape = (value) => String(value ?? "").replace(/[&<>"']/g,
+  (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+// 未知用量的原因分类：请求失败与“成功但缺用量”必须分开显示。
+const USAGE_CAUSES = [
+  ["httpError", "HTTP 错误"],
+  ["transportError", "网络/超时/取消"],
+  ["invalidResponse", "响应无效"],
+  ["missingUsage", "响应缺用量"],
+  ["unclassified", "历史未分类"],
+];
+
+function usageCauseText(day) {
+  const causes = (day && day.unknownUsageByCause) || {};
+  return USAGE_CAUSES
+    .map(([key, label]) => [label, Math.max(0, Number(causes[key]) || 0)])
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) => `${label} ${usageNumber(count)}`)
+    .join("、");
+}
+
+function usageFailureText(failure) {
+  if (!failure || !failure.reason) return "";
+  const timestamp = Number(failure.at);
+  const date = new Date(timestamp * 1000);
+  const when = Number.isSafeInteger(timestamp) && timestamp > 0 && !Number.isNaN(date.getTime())
+    ? `，${date.toLocaleString(undefined, { timeZone: "Asia/Shanghai" })}` : "";
+  const code = failure.code ? ` [${failure.code}]` : "";
+  const detail = failure.detail ? `（${String(failure.detail).slice(0, 120)}）` : "";
+  return `${failure.reason}${code}${detail}${when}`;
+}
 
 function renderLlmUsage(u) {
   const el = $("#llm-usage-line");
   if (!el) return;
   const available = !u.status || u.status === "ok";
-  let text = available ? `今日 token：输入 ${usageNumber(u.prompt)} / 输出 ${usageNumber(u.completion)} / 总计 ${usageNumber(u.total)}`
+  let text = available ? `今日已记录 token：输入 ${usageNumber(u.prompt)} / 输出 ${usageNumber(u.completion)} / 总计 ${usageNumber(u.total)}`
     : `账本${u.status === "missing" ? "尚无记录" : "不可用"}：${u.statusMessage || u.status}（不能视为已用 0）`;
   text += Number(u.dailyLimit) > 0 ? `；每日上限 ${usageNumber(u.dailyLimit)}` : "；每日不限额";
-  if (available) text += `；实际请求 ${usageNumber(u.requests)} 次`;
+  if (available) text += `；请求尝试 ${usageNumber(u.requests)} 次`;
   if (u.withinLimit === false) text += "；已达上限，次日重置";
-  if (Number(u.unknownUsageRequests)) text += `；${usageNumber(u.unknownUsageRequests)} 次未返回用量，未计入 token`;
-  if (u.lastFailure?.reason) text += `；最近失败：${u.lastFailure.reason}${u.lastFailure.detail ? `（${String(u.lastFailure.detail).slice(0, 120)}）` : ""}`;
+  if (Number(u.unknownUsageRequests)) {
+    const causes = usageCauseText(u);
+    text += `；其中 ${usageNumber(u.unknownUsageRequests)} 次用量未知${causes ? `（${causes}）` : ""}，未知部分未计入 token`;
+  }
+  const failure = usageFailureText(u.lastFailure);
+  if (failure) text += `；最近失败：${failure}`;
+  if (u.lastFailure && u.lastFailure.code === "no_provider") {
+    text += "；该错误表示所配模型在当前服务商无可用提供者，请核对模型名称、账号权限与服务商路由";
+  }
   text += `；北京时间 UTC+08:00；更新于 ${new Date().toLocaleTimeString()}`;
   el.textContent = text;
   el.dataset.lastUsageText = text;
   const summary = $("#llm-usage-summary");
-  if (summary) summary.textContent = !available ? "累计与历史数据暂不可读取，不能视为零用量；请检查账本状态后重试。" : `累计 token ${usageNumber(u.allTime?.total)}（输入 ${usageNumber(u.allTime?.prompt)} / 输出 ${usageNumber(u.allTime?.completion)}），实际请求 ${usageNumber(u.allTime?.requests)} 次。统计起点 ${usageDate(u.statsStartedAt)}。${u.historyIncomplete ? "历史不完整：旧版已丢失的记录无法恢复。" : "仅统计本扩展记录到的调用。"}`;
+  if (summary) summary.textContent = !available ? "累计与历史数据暂不可读取，不能视为零用量；请检查账本状态后重试。" : `累计 token ${usageNumber(u.allTime?.total)}（输入 ${usageNumber(u.allTime?.prompt)} / 输出 ${usageNumber(u.allTime?.completion)}），请求尝试 ${usageNumber(u.allTime?.requests)} 次，其中 ${usageNumber(u.allTime?.unknownUsageRequests)} 次用量未知，其未知部分未计入 token。统计起点 ${usageDate(u.statsStartedAt)}。仅统计本扩展记录到的调用，不等于服务商账单。${u.historyIncomplete ? "历史不完整：旧版已丢失的记录无法恢复。" : ""}每日上限只按已记录 token 计算，用量未知的部分可能使实际消耗超过该上限。`;
   const history = $("#llm-usage-history");
   if (history) history.innerHTML = available && (u.history || []).length
-    ? `<table class="usage-table"><thead><tr><th>日期（北京时间）</th><th>输入</th><th>输出</th><th>总 token</th><th>请求</th></tr></thead><tbody>${u.history.map((day) => `<tr><td>${usageDate(day.date)}</td><td>${usageNumber(day.prompt)}</td><td>${usageNumber(day.completion)}</td><td>${usageNumber(day.total)}</td><td>${usageNumber(day.requests)}${Number(day.unknownUsageRequests) ? `（${usageNumber(day.unknownUsageRequests)} 次用量未知）` : ""}</td></tr>`).join("")}</tbody></table>`
+    ? `<table class="usage-table"><thead><tr><th>日期（北京时间）</th><th>输入</th><th>输出</th><th>总 token</th><th>请求</th><th>用量未知</th><th>最近失败（该日最后一次）</th></tr></thead><tbody>${u.history.map((day) => {
+      const causes = usageCauseText(day);
+      const dayFailure = usageFailureText(day.lastFailure);
+      return `<tr><td>${usageDate(day.date)}</td><td>${usageNumber(day.prompt)}</td><td>${usageNumber(day.completion)}</td><td>${usageNumber(day.total)}</td><td>${usageNumber(day.requests)}</td><td>${Number(day.unknownUsageRequests) ? `${usageNumber(day.unknownUsageRequests)} 次${causes ? `（${usageEscape(causes)}）` : ""}` : "-"}</td><td>${dayFailure ? usageEscape(dayFailure) : "-"}</td></tr>`;
+    }).join("")}</tbody></table>`
     : `<p class="hint">${available ? "暂无历史记录。" : "历史记录暂不可读取。"}</p>`;
   if ($("#llm-usage-prev")) $("#llm-usage-prev").disabled = llmUsageOffset === 0;
   if ($("#llm-usage-next")) $("#llm-usage-next").disabled = llmUsageOffset + LLM_USAGE_PAGE_SIZE >= Number(u.totalDays || 0);
@@ -191,6 +255,16 @@ function lxTimeoutNumber(selector, label) {
   return value;
 }
 
+function webSearchLimitNumber() {
+  const text = $("#search-web-limit").value.trim();
+  if (!text) return 50; // 空白按默认提交，不把清空当成无效编辑
+  const num = Number(text);
+  if (!Number.isInteger(num) || num < 1 || num > 200) {
+    throw new Error("Web 搜索结果数量必须是 1–200 的整数");
+  }
+  return num;
+}
+
 function toast(message, kind) {
   const el = $("#toast");
   el.textContent = message;
@@ -202,6 +276,7 @@ function toast(message, kind) {
 
 function markDirty(note) {
   dirty = true;
+  editRevision++;
   const bar = $("#save-bar");
   if (bar) bar.classList.add("show");
   const noteEl = $("#save-note");
@@ -251,6 +326,7 @@ function closeHelp() {
   helpBackgroundState = [];
   if (helpReturnFocus && typeof helpReturnFocus.focus === "function") helpReturnFocus.focus();
   helpReturnFocus = null;
+  lxCpuHelpSourceId = "";
 }
 
 $$("[data-help]").forEach((btn) => btn.addEventListener("click", () => openHelp(btn.dataset.help, btn)));
@@ -343,20 +419,26 @@ function switchPage(page) {
   $$("[data-page]").forEach((el) => el.classList.toggle("active", el.dataset.page === page));
 
   const isStorageSub = page === "tee" || page === "dirs";
-  const isAdvancedSub = page === "llm" || page === "lx";
+  const isAdvancedSub = page === "llm" || page === "lx" || page === "search";
+  const isExperimentalSub = page === "exp-direct" || page === "exp-musicdl-search" || page === "exp-layout" || page === "exp-cleanup";
 
   const storageTitle = $("#nav-storage-title");
   if (storageTitle) storageTitle.classList.toggle("active", isStorageSub);
   const advancedTitle = $("#nav-advanced-title");
   if (advancedTitle) advancedTitle.classList.toggle("active", isAdvancedSub);
+  const experimentalTitle = $("#nav-experimental-title");
+  if (experimentalTitle) experimentalTitle.classList.toggle("active", isExperimentalSub);
 
   const bottomStorage = $("#bottom-storage-trigger");
   if (bottomStorage) bottomStorage.classList.toggle("active", isStorageSub);
   const bottomAdvanced = $("#bottom-advanced-trigger");
   if (bottomAdvanced) bottomAdvanced.classList.toggle("active", isAdvancedSub);
+  const bottomExperimental = $("#bottom-experimental-trigger");
+  if (bottomExperimental) bottomExperimental.classList.toggle("active", isExperimentalSub);
 
   if (isStorageSub) setNavGroupExpanded("storage", true, true);
   if (isAdvancedSub) setNavGroupExpanded("advanced", true, true);
+  if (isExperimentalSub) setNavGroupExpanded("experimental", true, true);
 
   closeBottomSubMenu(false);
 
@@ -370,7 +452,7 @@ function switchPage(page) {
 $$("[data-page]").forEach((btn) => btn.addEventListener("click", () => switchPage(btn.dataset.page)));
 
 // 一级菜单纯折叠：不跳页、不标脏、首访收起、记忆到 localStorage
-["storage", "advanced"].forEach((group) => {
+["storage", "advanced", "experimental"].forEach((group) => {
   const expanded = isNavGroupExpanded(group);
   setNavGroupExpanded(group, expanded, false);
   const titleBtn = $("#nav-" + group + "-title");
@@ -387,6 +469,7 @@ $$("[data-page]").forEach((btn) => btn.addEventListener("click", () => switchPag
 [
   ["#bottom-storage-trigger", "#bottom-storage-menu"],
   ["#bottom-advanced-trigger", "#bottom-advanced-menu"],
+  ["#bottom-experimental-trigger", "#bottom-experimental-menu"],
 ].forEach(([triggerSel, menuSel]) => {
   const trigger = $(triggerSel);
   const menu = $(menuSel);
@@ -547,9 +630,15 @@ async function loadStatus(timeoutMs = 0) {
         const why = String(s.detail || "").trim();
         return `<span class="state-line"><span class="dot err"></span>${escapeHtml(PROC_LABEL[name])}：不可达${why ? "（" + escapeHtml(why) + "）" : ""}</span>`;
       }
+      // musicdl 进程在跑不代表搜得到歌：搜索健康为 warn 时改黄点并写明原因（#157）。
+      if (name === "musicdl" && s.search && s.search.level === "warn") {
+        return `<span class="state-line"><span class="dot warn"></span>${escapeHtml(PROC_LABEL[name])}：${escapeHtml(String(s.search.note || "搜索异常"))}</span>`;
+      }
       return `<span class="state-line"><span class="dot ok"></span>${escapeHtml(PROC_LABEL[name])}：正常</span>`;
     }).join("");
     lxRuntimeSnapshot = st.lx_source || null;
+    lxRuntimeStatusUnknown = false;
+    syncLxCpuAlerts((lxRuntimeSnapshot || {}).sources);
     syncLxSourceOrder();
     renderLxSourceList(); // 只同步运行徽标，不重载配置或丢弃尚未保存的编辑。
     renderLxSourceOrder();
@@ -585,6 +674,7 @@ async function loadStatus(timeoutMs = 0) {
   } catch (exc) {
     // 旧快照不能无限期显示绿色“运行就绪”；保留用户尚未保存的编辑。
     lxRuntimeSnapshot = null;
+    lxRuntimeStatusUnknown = true;
     renderLxSourceList();
     $("#ov-provider-body").textContent = "状态加载失败：" + exc.message;
     $("#ov-processes").innerHTML = '<span class="chip"><span class="dot"></span>进程状态未知（获取失败）</span>';
@@ -598,7 +688,9 @@ async function loadConfig(timeoutMs = 0) {
   const cfg = await api("/api/config", undefined, timeoutMs);
   configValues = cfg.values;
   configPresence = cfg.presence || {};
+  currentConfigRevision = cfg.revision || "";
   configSchema = cfg.schema || {};
+  scanAdminPasswordConfigured = Boolean(cfg.scan_admin_password_configured);
   const expectedBuild = typeof window !== "undefined" ? window.FNMUSIC_WEBUI_BUILD || "" : "";
   const apiBuild = cfg.webui_build || "";
   const mismatch = Boolean(expectedBuild && apiBuild && expectedBuild !== apiBuild)
@@ -606,7 +698,10 @@ async function loadConfig(timeoutMs = 0) {
   $("#webui-build-mismatch").hidden = !mismatch;
   applyConfigToForm();
   clearDirty();
-  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) await loadMusicUsers();
+  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER || configSchema[NETEASE_RECIPIENTS_KEY]) {
+    try { await loadMusicUsers(); } catch (err) { console.warn("加载歌单用户列表异常", err); }
+  }
+  try { await loadUserStorage(); } catch (err) { console.warn("加载用户目录异常", err); }
 }
 
 function applyConfigToForm() {
@@ -633,6 +728,7 @@ function applyConfigToForm() {
     ["#direct-netease", "FNMUSIC_NETEASE_DIRECT_PLAY"],
     ["#direct-musicdl", "FNMUSIC_MUSICDL_DIRECT_PLAY"],
     ["#direct-lx", "FNMUSIC_LX_DIRECT_PLAY"],
+    ["#musicdl-official-search", "FNMUSIC_MUSICDL_OFFICIAL_SEARCH"],
   ].forEach(([selector, key]) => {
     const el = $(selector);
     el.disabled = !configSchema[key];
@@ -641,17 +737,29 @@ function applyConfigToForm() {
   $("#recommend-hot").checked = v.FNMUSIC_RECOMMEND_HOT === "true";
   $("#recommend-daily").checked = v.FNMUSIC_RECOMMEND_DAILY === "true";
   $("#public-playlists-enabled").checked = v.FNMUSIC_PUBLIC_PLAYLISTS_ENABLED === "true";
+  const supportsSyncAll = Boolean(configSchema.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL);
+  const syncAllEl = $("#public-playlists-sync-all");
+  syncAllEl.disabled = !supportsSyncAll || !$("#public-playlists-enabled").checked;
+  publicSyncAll = supportsSyncAll && v.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL === "true";
+  syncAllEl.checked = publicSyncAll;
   publicSelectionDetailSeq++;
+  abortActivePublicDetailRequests();
   publicUserChanges.clear();
+  publicSharedChanged = false;
+  try {
+    const sharedSelection = JSON.parse(v.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION || "[]");
+    publicSharedSelection = Array.isArray(sharedSelection) ? sharedSelection : [];
+  } catch (_) { publicSharedSelection = []; }
   if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
     try {
       const mapping = JSON.parse(v.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER || "{}");
       publicSelectionMap = mapping && typeof mapping === "object" && !Array.isArray(mapping) ? mapping : {};
     } catch (_) { publicSelectionMap = {}; }
-    publicSelection = Array.isArray(publicSelectionMap[publicUserGuid]) ? publicSelectionMap[publicUserGuid] : [];
+    publicSelection = publicSyncAll
+      ? publicSharedSelection
+      : (Array.isArray(publicSelectionMap[publicUserGuid]) ? publicSelectionMap[publicUserGuid] : []);
   } else try {
-    publicSelection = JSON.parse(v.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION || "[]");
-    if (!Array.isArray(publicSelection)) publicSelection = [];
+    publicSelection = publicSharedSelection;
   } catch (_) { publicSelection = []; }
   $("#public-playlists-browser").hidden = !$("#public-playlists-enabled").checked;
   renderMusicUsers();
@@ -677,6 +785,20 @@ function applyConfigToForm() {
   updateScanLabels();
   updateTeeCountLabel();
   updateBindTimeoutLabel();
+  if ($("#tee-save-by-user")) {
+    $("#tee-save-by-user").checked = v.FNMUSIC_TEE_SAVE_BY_USER === "true";
+    $("#tee-save-by-user").disabled = !configSchema.FNMUSIC_TEE_SAVE_BY_USER;
+  }
+  savedUserDirs = parseUserMap(v.FNMUSIC_TEE_SAVE_DIR_BY_USER);
+  savedUserScans = parseUserMap(v.FNMUSIC_LIBRARY_SCAN_BY_USER);
+  if ($("#scan-admin-username")) $("#scan-admin-username").value = v.FNMUSIC_SCAN_ADMIN_USERNAME || "";
+  if ($("#scan-admin-device-id")) $("#scan-admin-device-id").value = v.FNMUSIC_SCAN_ADMIN_DEVICE_ID || "";
+  scanAdminPasswordDirty = false;
+  scanAdminPasswordClear = false;
+  if ($("#scan-admin-password")) {
+    $("#scan-admin-password").value = "";
+    $("#scan-admin-password").placeholder = scanAdminPasswordConfigured ? "已保存，留空表示不修改" : "未配置";
+  }
   $("#llm-base").value = v.FNMUSIC_LLM_BASE_URL || "";
   $("#llm-key").value = v.FNMUSIC_LLM_API_KEY || "";
   $("#llm-model").value = v.FNMUSIC_LLM_MODEL || "";
@@ -690,11 +812,17 @@ function applyConfigToForm() {
   $("#liked-size").value = v.FNMUSIC_LIKED_SIZE ?? "20";
   updateLlmLikedSettings();
   refreshLlmUsage();
-  $("#search-timeout").value = v.FNMUSIC_SEARCH_TIMEOUT || "15";
+  $("#search-timeout").value = v.FNMUSIC_SEARCH_TIMEOUT || "30";
   $("#search-deep").checked = v.FNMUSIC_SEARCH_DEEP_PAGE !== "false";
   $("#search-deep-max").value = v.FNMUSIC_SEARCH_DEEP_MAX_PAGES || "10";
+  const webLimitEl = $("#search-web-limit");
+  webLimitEl.disabled = !configSchema.FNMUSIC_WEB_SEARCH_RESULT_LIMIT;
+  webLimitEl.value = v.FNMUSIC_WEB_SEARCH_RESULT_LIMIT || "50";
   $("#netease-my-playlists").checked = v.FNMUSIC_NETEASE_MY_PLAYLISTS === "true";
   $("#netease-playlist-resident").checked = v.FNMUSIC_NETEASE_PLAYLIST_RESIDENT === "true";
+  neteaseRecipients = new Set(readNeteaseRecipients() || []);
+  neteaseRecipientsEdited = false;
+  renderNeteaseRecipients(provider);
   $("#lx-url").value = "";
   lxVerifiedUrl = null;
   $("#lx-resolver-timeout").value = v.LX_RESOLVER_TIMEOUT || "8.0";
@@ -740,6 +868,8 @@ function collectConfig() {
     ...(configSchema.FNMUSIC_NETEASE_DIRECT_PLAY ? { FNMUSIC_NETEASE_DIRECT_PLAY: $("#direct-netease").checked } : {}),
     ...(configSchema.FNMUSIC_MUSICDL_DIRECT_PLAY ? { FNMUSIC_MUSICDL_DIRECT_PLAY: $("#direct-musicdl").checked } : {}),
     ...(configSchema.FNMUSIC_LX_DIRECT_PLAY ? { FNMUSIC_LX_DIRECT_PLAY: $("#direct-lx").checked } : {}),
+    ...(configSchema.FNMUSIC_MUSICDL_OFFICIAL_SEARCH
+      ? { FNMUSIC_MUSICDL_OFFICIAL_SEARCH: $("#musicdl-official-search").checked } : {}),
     ...(configSchema.FNMUSIC_PLAY_QUALITY ? {
       FNMUSIC_PLAY_QUALITY: ($$("input[name=play-quality]").find((el) => el.checked) || {}).value || "lossless",
     } : {}),
@@ -754,6 +884,8 @@ function collectConfig() {
     FNMUSIC_RECOMMEND_HOT: $("#recommend-hot").checked,
     FNMUSIC_RECOMMEND_DAILY: $("#recommend-daily").checked,
     FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: $("#public-playlists-enabled").checked,
+    ...(configSchema.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL
+      ? { FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: publicSyncAll } : {}),
     FNMUSIC_TEE_SAVE_ENABLED: $("#tee-enabled").checked,
     FNMUSIC_AUTO_COVER: $("#auto-cover").checked,
     FNMUSIC_LYRIC_AUTO_DL: $("#lyric-auto-dl").checked,
@@ -768,6 +900,13 @@ function collectConfig() {
     FNMUSIC_LIBRARY_SCAN_PATH: $("#scan-path").value.trim(),
     FNMUSIC_SCAN_DELAY_S: parseFloat($("#scan-delay").value) || 0,
     FNMUSIC_SCAN_COOLDOWN_S: parseFloat($("#scan-cooldown").value) || 0,
+    ...(configSchema.FNMUSIC_TEE_SAVE_BY_USER && $("#tee-save-by-user")
+      ? { FNMUSIC_TEE_SAVE_BY_USER: $("#tee-save-by-user").checked } : {}),
+    ...(configSchema.FNMUSIC_SCAN_ADMIN_USERNAME && $("#scan-admin-username")
+      ? { FNMUSIC_SCAN_ADMIN_USERNAME: $("#scan-admin-username").value.trim() } : {}),
+    ...(configSchema.FNMUSIC_SCAN_ADMIN_DEVICE_ID && $("#scan-admin-device-id")
+      ? { FNMUSIC_SCAN_ADMIN_DEVICE_ID: $("#scan-admin-device-id").value.trim() } : {}),
+    ...scanAdminPasswordUpdate(),
     FNMUSIC_LLM_BASE_URL: $("#llm-base").value.trim(),
     FNMUSIC_LLM_API_KEY: $("#llm-key").value.trim(),
     FNMUSIC_LLM_MODEL: $("#llm-model").value.trim(),
@@ -777,9 +916,11 @@ function collectConfig() {
     FNMUSIC_LLM_EXTRA_BODY: $("#llm-extra-body").value.trim(),
     FNMUSIC_LLM_LIKED_ENABLED: $("#llm-liked").checked,
     FNMUSIC_LLM_DAILY_ENABLED: $("#llm-daily").checked,
-    FNMUSIC_SEARCH_TIMEOUT: parseInt($("#search-timeout").value || "15", 10) || 15,
+    FNMUSIC_SEARCH_TIMEOUT: parseInt($("#search-timeout").value || "30", 10) || 30,
     FNMUSIC_SEARCH_DEEP_PAGE: $("#search-deep").checked,
     FNMUSIC_SEARCH_DEEP_MAX_PAGES: parseInt($("#search-deep-max").value || "10", 10) || 10,
+    ...(configSchema.FNMUSIC_WEB_SEARCH_RESULT_LIMIT
+      ? { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: webSearchLimitNumber() } : {}),
     FNMUSIC_NETEASE_MY_PLAYLISTS: $("#netease-my-playlists").checked,
     FNMUSIC_NETEASE_PLAYLIST_RESIDENT: $("#netease-playlist-resident").checked,
     LX_SOURCE_LIST: JSON.stringify(lxSourceList),
@@ -796,19 +937,29 @@ function collectConfig() {
   }
   if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
     stashPublicUser();
-    if (publicUsersReady && publicUserChanges.size) {
+    if (publicUserChanges.size) {
       const changes = {};
       for (const user of publicUserChanges) {
-        changes[user] = (publicSelectionMap[user] || []).map(({ provider, source, kind, id }) =>
-          ({ provider, source, kind, id }));
+        changes[user] = publicSelectionPayload(publicSelectionMap[user] || []);
       }
       values.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER = JSON.stringify(changes);
     }
+    if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL
+        && (publicSharedChanged || configPresence.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION)) {
+      values.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION = JSON.stringify(
+        publicSelectionPayload(publicSharedSelection)
+      );
+    }
   } else if ($("#public-playlists-enabled").checked || publicSelection.length || configPresence.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION) {
     values.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION = JSON.stringify(
-      publicSelection.map(({ provider, source, kind, id }) => ({ provider, source, kind, id }))
+      publicSelectionPayload(publicSelection)
     );
   }
+  if (configSchema[NETEASE_RECIPIENTS_KEY] && publicUsersReady && !musicUsersLoading && neteaseRecipientsEdited
+      && neteaseRecipientsChanged()) {
+    values[NETEASE_RECIPIENTS_KEY] = JSON.stringify([...neteaseRecipients].sort());
+  }
+  Object.assign(values, userStorageConfigPatch());
   const dlDir = values.FNMUSIC_TEE_SAVE_DIR;
   const cacheDir = values.FNMUSIC_CACHE_DIR;
   for (const [label, p] of [["下载目录", dlDir], ["歌曲缓存目录", cacheDir]]) {
@@ -819,6 +970,7 @@ function collectConfig() {
   if (dlDir && cacheDir && (dlDir === cacheDir || dlDir.startsWith(cacheDir + "/") || cacheDir.startsWith(dlDir + "/"))) {
     throw new Error("歌曲缓存目录与下载目录不能相同或互为父子目录");
   }
+  validateUserStoragePatch(values);
   if (provider === "musicdl") {
     values.FNMUSIC_ONLINE_SOURCES = platforms.enabled.join(",");
     values.MUSICDL_SOURCES = platforms.enabled.join(",");
@@ -846,6 +998,49 @@ function filterConfigBySchema(values) {
   return Object.fromEntries(Object.entries(values).filter(([key]) => supported.has(key)));
 }
 
+async function pollConfigJob(jobId, onProgress, timeoutMs = 60000) {
+  const deadline = performance.now() + timeoutMs;
+  const interval = globalThis.CONFIG_JOB_POLL_INTERVAL ?? 600;
+  while (performance.now() < deadline) {
+    try {
+      const data = await api(`/api/config/jobs/${encodeURIComponent(jobId)}`, undefined,
+        Math.max(1, deadline - performance.now()));
+      const job = data.job;
+      if (!job) throw new Error("无法获取任务详情");
+      if (onProgress) onProgress(job);
+      if (["success", "partial"].includes(job.status)) return job.result || {};
+      if (["failed", "conflict"].includes(job.status)) throw Object.assign(
+        new Error(job.error || job.message || "保存失败"), {terminal: true});
+    } catch (exc) {
+      if (exc.status === 404 || exc.terminal) throw exc;
+    }
+    if (interval > 0) await new Promise((resolve) => setTimeout(resolve, interval));
+  }
+  throw new Error("保存已达到时限，请刷新运行状态查看结果");
+}
+
+async function checkActiveConfigJob() {
+  try {
+    const data = await api("/api/config/jobs/active", undefined, 3000);
+    if (!data.active || !data.job) return;
+    const btn = $("#save-btn");
+    btn.disabled = true;
+    try {
+      await pollConfigJob(data.job.job_id, (job) => {
+        btn.textContent = `保存中（${job.progress || 0}%）…`;
+      });
+      await loadConfig(3000);
+      clearDirty();
+      toast("配置已保存生效", "ok");
+    } catch (exc) {
+      toast("保存任务失败：" + exc.message, "fail");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "保存并生效";
+    }
+  } catch (_) { /* 旧后端可无任务接口 */ }
+}
+
 async function saveConfig() {
   const btn = $("#save-btn");
   if (btn.disabled) return;
@@ -865,16 +1060,28 @@ async function saveConfig() {
         if (res.mode === "fail") { toast(label + "不可用：" + res.message, "fail"); return; }
       }
     }
+    const dirPatch = values.FNMUSIC_TEE_SAVE_DIR_BY_USER || {};
+    for (const [guid, path] of Object.entries(dirPatch)) {
+      if (!path || path === (savedUserDirs[guid] || "")) continue;
+      const res = await fsCheckDir(path, Math.max(1, started + 3000 - performance.now()));
+      if (res.mode === "fail") { toast("用户目录不可用：" + res.message, "fail"); return; }
+    }
     const pendingNew = lxPendingActivationCount();
     btn.textContent = pendingNew > 0
       ? `保存中（快速确认 ${pendingNew} 个新源，一分钟内返回）…`
       : "保存中（一分钟内返回）…";
     if (currentPage === "lx" && !lxSourceListDirty) delete values.LX_SOURCE_LIST;
-    const result = await api("/api/config", {
+    let result = await api("/api/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values }),
+      body: JSON.stringify({ values, base_revision: currentConfigRevision || null }),
     }, remaining());
+    if (result.job_id && ["pending", "running"].includes(result.status)) {
+      result = await pollConfigJob(result.job_id, (job) => {
+        btn.textContent = `保存中（${job.progress || 0}%）…`;
+      }, remaining());
+    }
+    if (result.new_revision) currentConfigRevision = result.new_revision;
     const failed = (result.actions || []).filter((a) => !a.ok && !a.auto_disabled);
     const warnings = result.warnings || [];
     const parts = [];
@@ -911,6 +1118,8 @@ async function saveConfig() {
     } else {
       toast(parts.join("；") || "配置无变化", "ok");
     }
+    // 只按本次已确认成功的停用操作清标；部分失败或超时不能凭本地表单状态清除。
+    clearLxCpuAlertsAfterSavedConfig(result);
     if (result.values) {
       configValues = { ...configValues, ...result.values };
       applyConfigToForm();
@@ -962,6 +1171,7 @@ function syncProviderPanels(provider) {
   $("#panel-musicbox").hidden = provider !== "musicbox";
   $("#panel-musicdl").hidden = provider !== "musicdl";
   $("#panel-lxmusic").hidden = provider !== "lxmusic";
+  renderNeteaseRecipients(provider);
 }
 $$("input[name=provider]").forEach((el) =>
   el.addEventListener("change", async () => {
@@ -1022,6 +1232,207 @@ function renderPlatformChips() {
 }
 $("#platform-search").addEventListener("input", renderPlatformChips);
 $("#platform-reload").addEventListener("click", loadPlatforms);
+$("#platform-test-btn").addEventListener("click", () => {
+  const panel = $("#platform-test-panel");
+  panel.hidden = !panel.hidden;
+  if (!panel.hidden && !$("#platform-test-tbody").children.length) renderPlatformTestTable([]);
+});
+
+/* -------------------------------------------------------------- 平台批量测试 */
+let platformTestJob = null;
+let platformTestTimer = null;
+let platformTestPolling = false;
+
+function formatPlatformLatency(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  if (n < 1000) return `${Math.round(n)}ms`;
+  return `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}s`;
+}
+
+function renderPlatformTestStats(done, total, okCount, failCount) {
+  const setText = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
+  setText("#platform-test-stat-done", `${done}/${total}`);
+  setText("#platform-test-stat-ok", String(okCount));
+  setText("#platform-test-stat-fail", String(failCount));
+}
+
+function setPlatformTestMessage(text) {
+  const el = $("#platform-test-summary");
+  if (el) el.textContent = text || "";
+}
+
+function renderPlatformTestTable(results) {
+  const tbody = $("#platform-test-tbody");
+  const wrap = $("#platform-test-table-wrap");
+  if (!results || !results.length) { wrap.hidden = true; tbody.innerHTML = ""; return; }
+  wrap.hidden = false;
+  const enabledSet = new Set(platforms.enabled);
+  tbody.innerHTML = results.map((r) => {
+    const ok = r.status === "ok";
+    const cls = ok ? "ok" : "err";
+    const titles = ok ? (r.titles || [r.title]).filter(Boolean).join("、") : (r.error || "");
+    const isOn = enabledSet.has(r.platform);
+    const badge = ok ? '<span class="pt-badge ok">✓ 可用</span>' : '<span class="pt-badge err">✗ 不可用</span>';
+    const toggle = `<button class="btn small platform-toggle${isOn ? " on" : ""}" data-platform="${escapeHtml(r.platform)}" data-on="${isOn}">${isOn ? "停用" : "启用"}</button>`;
+    const count = Number.isFinite(Number(r.count)) ? Number(r.count) : 0;
+    return `<tr class="${cls}">`
+      + `<td class="pt-name">${escapeHtml(r.platform)}</td>`
+      + `<td><div class="pt-status">${badge}${toggle}</div></td>`
+      + `<td class="num">${formatPlatformLatency(r.latency_ms)}</td>`
+      + `<td class="num">${count}</td>`
+      + `<td class="pt-sample" title="${escapeHtml(titles)}">${escapeHtml(titles || "—")}</td>`
+      + `</tr>`;
+  }).join("");
+  tbody.querySelectorAll(".platform-toggle").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.platform;
+      const set = new Set(platforms.enabled);
+      if (set.has(p)) set.delete(p); else set.add(p);
+      platforms.enabled = Array.from(set);
+      renderPlatformChips();
+      renderPlatformTestTable(platformTestJob ? platformTestJob.results : results);
+      markDirty("musicdl 平台已修改");
+    });
+  });
+}
+
+function updatePlatformTestProgress(done, total) {
+  const wrap = $("#platform-test-progress-wrap");
+  const fill = $("#platform-test-progress");
+  const text = $("#platform-test-progress-text");
+  wrap.hidden = false;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+  fill.style.width = pct + "%";
+  text.textContent = `${done}/${total} · ${pct}%`;
+}
+
+async function pollPlatformTestJob() {
+  if (platformTestPolling || !platformTestJob || platformTestJob.status !== "running") return;
+  const job = platformTestJob;
+  platformTestPolling = true;
+  try {
+    const data = await api("/api/platforms/test/status?job=" + encodeURIComponent(job.job_id), undefined, 5000);
+    if (platformTestJob !== job || job.status !== "running") return;
+    if (!data.ok) throw new Error(data.error || "status failed");
+    platformTestJob.status = data.status;
+    platformTestJob.results = data.results || [];
+    platformTestJob.progress = data.progress || platformTestJob.progress;
+    renderPlatformTestTable(platformTestJob.results);
+    updatePlatformTestProgress(platformTestJob.progress.done, platformTestJob.progress.total);
+    const okCount = data.ok_count ?? platformTestJob.results.filter((r) => r.status === "ok").length;
+    const failCount = (data.fail_count ?? platformTestJob.results.filter((r) => r.status !== "ok").length);
+    renderPlatformTestStats(platformTestJob.progress.done, platformTestJob.progress.total, okCount, failCount);
+    $("#platform-test-enable-ok").textContent = `启用成功的 (${okCount})`;
+    $("#platform-test-disable-fail").textContent = `关闭无效的 (${failCount})`;
+    if (data.status !== "running") {
+      $("#platform-test-actions").hidden = false;
+      $("#platform-test-start").disabled = false;
+      $("#platform-test-stop").disabled = true;
+      setPlatformTestMessage(data.status === "done" ? "测试完成，可批量启停平台" :
+        data.status === "cancelled" ? "已停止，可操作已完成的结果" : "测试失败，可重新测试");
+      clearTimeout(platformTestTimer);
+      platformTestTimer = null;
+    } else {
+      setPlatformTestMessage("测试进行中…");
+      platformTestTimer = setTimeout(pollPlatformTestJob, 1000);
+    }
+  } catch (exc) {
+    if (platformTestJob !== job || job.status !== "running") return;
+    if (exc.status === 404) {
+      job.status = "expired";
+      $("#platform-test-start").disabled = false;
+      $("#platform-test-stop").disabled = true;
+      setPlatformTestMessage("测试记录已过期，请重新测试");
+    } else {
+      setPlatformTestMessage(`查询失败，将重试：${exc.message}`);
+      platformTestTimer = setTimeout(pollPlatformTestJob, 1000);
+    }
+  } finally {
+    platformTestPolling = false;
+  }
+}
+
+async function startPlatformTest() {
+  const keyword = $("#platform-test-keyword").value.trim() || "周杰伦";
+  const concurrency = parseInt($("#platform-test-concurrency").value, 10) || 4;
+  $("#platform-test-start").disabled = true;
+  $("#platform-test-stop").disabled = true;
+  clearTimeout(platformTestTimer);
+  platformTestJob = null;
+  $("#platform-test-actions").hidden = true;
+  setPlatformTestMessage("正在启动…");
+  renderPlatformTestStats(0, 0, 0, 0);
+  renderPlatformTestTable([]);
+  $("#platform-test-progress-wrap").hidden = true;
+  try {
+    const data = await api("/api/platforms/test/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ keyword, concurrency }) }, 15000);
+    if (!data.ok) throw new Error(data.error || "start failed");
+    platformTestJob = { job_id: data.job_id, status: "running", results: [], progress: { done: 0, total: data.total } };
+    $("#platform-test-stop").disabled = false;
+    updatePlatformTestProgress(0, data.total);
+    platformTestTimer = setTimeout(pollPlatformTestJob, 1000);
+  } catch (exc) {
+    setPlatformTestMessage(`启动失败：${exc.message}`);
+    $("#platform-test-start").disabled = false;
+    $("#platform-test-stop").disabled = true;
+  }
+}
+
+async function stopPlatformTest() {
+  const job = platformTestJob;
+  if (!job || job.status !== "running") return;
+  $("#platform-test-stop").disabled = true;
+  try {
+    const data = await api("/api/platforms/test/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ job_id: job.job_id }) }, 10000);
+    if (!data.ok) throw new Error(data.error || "stop failed");
+    if (platformTestJob !== job) return;
+    job.status = "cancelled";
+    clearTimeout(platformTestTimer);
+    platformTestTimer = null;
+    $("#platform-test-start").disabled = false;
+    $("#platform-test-actions").hidden = false;
+    setPlatformTestMessage("已停止，可操作已完成的结果");
+  } catch (exc) {
+    if (platformTestJob !== job) return;
+    $("#platform-test-stop").disabled = job.status !== "running";
+    setPlatformTestMessage(`停止失败：${exc.message}`);
+  }
+}
+
+$("#platform-test-start").addEventListener("click", startPlatformTest);
+$("#platform-test-stop").addEventListener("click", stopPlatformTest);
+$("#platform-test-enable-ok").addEventListener("click", () => {
+  const okPlatforms = platformTestJob ? platformTestJob.results.filter((r) => r.status === "ok").map((r) => r.platform) : [];
+  const set = new Set(platforms.enabled);
+  okPlatforms.forEach((p) => set.add(p));
+  platforms.enabled = Array.from(set);
+  renderPlatformChips();
+  renderPlatformTestTable(platformTestJob ? platformTestJob.results : []);
+  markDirty("已启用测试成功的平台");
+});
+$("#platform-test-disable-fail").addEventListener("click", () => {
+  const failPlatforms = platformTestJob ? platformTestJob.results.filter((r) => r.status !== "ok").map((r) => r.platform) : [];
+  const set = new Set(platforms.enabled);
+  failPlatforms.forEach((p) => set.delete(p));
+  platforms.enabled = Array.from(set);
+  renderPlatformChips();
+  renderPlatformTestTable(platformTestJob ? platformTestJob.results : []);
+  markDirty("已关闭测试失败的平台");
+});
+$("#platform-test-enable-all").addEventListener("click", () => {
+  const all = platformTestJob ? platformTestJob.results.map((r) => r.platform) : platforms.registered;
+  platforms.enabled = Array.from(new Set(all));
+  renderPlatformChips();
+  renderPlatformTestTable(platformTestJob ? platformTestJob.results : []);
+  markDirty("已启用全部测试平台");
+});
+$("#platform-test-disable-all").addEventListener("click", () => {
+  platforms.enabled = [];
+  renderPlatformChips();
+  renderPlatformTestTable(platformTestJob ? platformTestJob.results : []);
+  markDirty("已停用全部平台");
+});
 
 /* -------------------------------------------------------------- 公共歌单 */
 const PUBLIC_PROVIDER_OPTIONS = [
@@ -1030,11 +1441,113 @@ const PUBLIC_PROVIDER_OPTIONS = [
 ];
 const PUBLIC_SOURCE_LABEL = { netease: "网易", wy: "网易", kw: "酷我", kg: "酷狗", tx: "QQ", mg: "咪咕" };
 
+function publicSelectionPayload(selection) {
+  return (selection || []).map(({ provider, source, kind, id }) =>
+    ({ provider, source, kind, id }));
+}
+
+function publicSelectionTarget() {
+  return publicSyncAll ? "all" : `user:${publicUserGuid}`;
+}
+
+function publicSelectionEditable() {
+  if (!$("#public-playlists-enabled").checked) return false;
+  if (publicSyncAll) return true;
+  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
+    return publicUsersReady && Boolean(publicUserGuid);
+  }
+  return true;
+}
+
 function stashPublicUser(changed = false) {
+  if (publicSyncAll) {
+    publicSharedSelection = publicSelection;
+    if (changed) publicSharedChanged = true;
+    return;
+  }
   if (!configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER || !publicUserGuid) return;
   publicSelectionMap[publicUserGuid] = publicSelection;
   if (changed) publicUserChanges.add(publicUserGuid);
 }
+
+function readNeteaseRecipients() {
+  try {
+    const value = JSON.parse(configValues[NETEASE_RECIPIENTS_KEY]);
+    return Array.isArray(value) && value.every((guid) =>
+      typeof guid === "string" && guid && guid === guid.trim() && guid !== "shared") ? value : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function neteaseRecipientsChanged() {
+  const previous = readNeteaseRecipients();
+  if (previous === null) return true;
+  const saved = new Set(previous);
+  return saved.size !== neteaseRecipients.size || [...neteaseRecipients].some((guid) => !saved.has(guid));
+}
+
+function neteaseRoster() {
+  return publicUsers.filter((user) =>
+    typeof user.guid === "string" && user.guid && user.guid === user.guid.trim() && user.guid !== "shared");
+}
+
+function renderNeteaseRecipients(provider) {
+  const card = $("#netease-playlists-card");
+  if (!card) return;
+  const resident = $("#netease-playlist-resident").checked;
+  const useNetease = provider === undefined ? !$("#panel-musicbox").hidden : provider === "musicbox";
+  card.hidden = !useNetease && !resident;
+  const panel = $("#netease-users-panel");
+  panel.hidden = !configSchema[NETEASE_RECIPIENTS_KEY] || !$("#netease-my-playlists").checked;
+  if (panel.hidden || card.hidden) return;
+  const pending = !Object.hasOwn(configPresence, NETEASE_RECIPIENTS_KEY)
+    && !configValues[NETEASE_RECIPIENTS_KEY];
+  const editable = publicUsersReady && !musicUsersLoading && !pending;
+  const users = publicUsersReady ? neteaseRoster() : [];
+  $("#netease-users-retry").disabled = musicUsersLoading;
+  $("#netease-users-select-all").disabled = !editable || !users.length;
+  $("#netease-users-clear").disabled = !editable || (!neteaseRecipients.size && readNeteaseRecipients() !== null);
+  $("#netease-users-note").textContent = musicUsersLoading ? "正在读取飞牛音乐用户…"
+    : musicUsersError || (pending ? "正在初始化接收名单，请稍后刷新管理台。"
+      : users.length ? "只向勾选的用户同步。以后新增的用户默认不勾选。"
+        : "没有有效的飞牛音乐用户。请先登录飞牛音乐，再刷新用户。");
+  $("#netease-users-list").replaceChildren(...users.map((user) => {
+    const row = document.createElement("label");
+    row.className = "public-item";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = neteaseRecipients.has(user.guid);
+    checkbox.disabled = !editable;
+    const name = document.createElement("span");
+    name.textContent = (user.name || user.guid) + (user.role === "admin" ? "（管理员）" : "");
+    checkbox.addEventListener("change", () => {
+      if (checkbox.disabled || musicUsersLoading || !publicUsersReady) return;
+      if (checkbox.checked) neteaseRecipients.add(user.guid);
+      else neteaseRecipients.delete(user.guid);
+      neteaseRecipientsEdited = true;
+      $("#netease-users-clear").disabled = !neteaseRecipients.size;
+      markDirty("网易账号歌单接收用户需保存后生效");
+    });
+    row.appendChild(checkbox);
+    row.appendChild(name);
+    return row;
+  }));
+}
+
+function setAllNeteaseRecipients(selectAll) {
+  if ($("#netease-users-panel").hidden || $("#netease-playlists-card").hidden) return;
+  const button = $(selectAll ? "#netease-users-select-all" : "#netease-users-clear");
+  if (button.disabled) return;
+  neteaseRecipients = new Set(selectAll ? neteaseRoster().map((user) => user.guid) : []);
+  neteaseRecipientsEdited = true;
+  renderNeteaseRecipients();
+  markDirty("网易账号歌单接收用户需保存后生效");
+}
+
+$("#netease-users-select-all").addEventListener("click", () => setAllNeteaseRecipients(true));
+$("#netease-users-clear").addEventListener("click", () => setAllNeteaseRecipients(false));
+$("#netease-users-retry").addEventListener("click", () => loadMusicUsers());
 
 function renderMusicUsers() {
   const panel = $("#public-users-panel");
@@ -1043,15 +1556,29 @@ function renderMusicUsers() {
   panel.hidden = !perUser || !$("#public-playlists-enabled").checked;
   if (!perUser) return;
   const selector = $("#public-user");
+  const syncAllEl = $("#public-playlists-sync-all");
+  syncAllEl.disabled = !configSchema.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL
+    || !$("#public-playlists-enabled").checked;
+  syncAllEl.checked = publicSyncAll;
   selector.innerHTML = '<option value="">请先选择飞牛音乐用户</option>' + publicUsers.map((user) =>
     `<option value="${escapeHtml(user.guid)}">${escapeHtml(user.name || user.guid)}${user.role === "admin" ? "（管理员）" : ""}</option>`).join("");
   selector.value = publicUserGuid;
-  selector.disabled = !publicUsersReady || !publicUsers.length;
-  $("#public-playlists-browser").hidden = panel.hidden || !publicUsersReady || !publicUserGuid;
+  selector.disabled = publicSyncAll || !publicUsersReady || !publicUsers.length;
+  $("#public-playlists-browser").hidden = !publicSelectionEditable();
+  $("#public-users-note").textContent = publicSyncAll
+    ? "正在配置所有用户共享的歌单；个人配置已保留。"
+    : (publicUsersReady
+      ? (publicUsers.length
+        ? `共 ${publicUsers.length} 位有效用户。先选择用户，再配置歌单；新用户默认没有公共歌单。`
+        : "飞牛音乐中还没有有效用户。请先登录飞牛音乐，再刷新用户。")
+      : $("#public-users-note").textContent);
 }
 
 async function loadMusicUsers() {
   const seq = ++publicUsersSeq;
+  musicUsersLoading = true;
+  musicUsersError = "";
+  renderNeteaseRecipients();
   $("#public-users-retry").disabled = true;
   $("#public-users-note").textContent = "正在读取飞牛音乐用户…";
   try {
@@ -1064,16 +1591,15 @@ async function loadMusicUsers() {
       publicSelectionMap = data.public_playlists_by_user;
     }
     if (!publicUsers.some((user) => user.guid === publicUserGuid)) publicUserGuid = "";
-    publicSelection = publicSelectionMap[publicUserGuid] || [];
-    $("#public-users-note").textContent = publicUsers.length
-      ? `共 ${publicUsers.length} 位有效用户。先选择用户，再配置歌单；新用户默认没有公共歌单。`
-      : "飞牛音乐中还没有有效用户。请先登录飞牛音乐，再刷新用户。";
+    if (!publicSyncAll) publicSelection = publicSelectionMap[publicUserGuid] || [];
   } catch (exc) {
     if (seq !== publicUsersSeq) return;
     publicUsersReady = false;
-    invalidatePublicBrowse();
-    publicSelectionDetailSeq++;
-    abortActivePublicDetailRequests();
+    if (!publicSyncAll) {
+      invalidatePublicBrowse();
+      publicSelectionDetailSeq++;
+      abortActivePublicDetailRequests();
+    }
     const isDirectRestricted = (exc && (exc.status === 403 || exc.status === 501))
       || String(exc && exc.message || "").includes("403")
       || String(exc && exc.message || "").includes("501")
@@ -1081,16 +1607,19 @@ async function loadMusicUsers() {
       || String(exc && exc.message || "").includes("安全架构")
       || String(exc && exc.message || "").includes("管理员");
     if (isDirectRestricted) {
-      $("#public-users-note").textContent = "安全架构限制：直连模式不支持读取飞牛音乐用户，请在飞牛桌面内打开管理台。";
+      musicUsersError = "安全架构限制：直连模式不支持读取飞牛音乐用户，请在飞牛桌面内打开管理台。";
     } else {
-      $("#public-users-note").textContent = "读取用户失败：" + exc.message + "。请点击刷新用户重试。";
+      musicUsersError = "读取用户失败：" + exc.message + "。请点击刷新用户重试。";
     }
+    $("#public-users-note").textContent = musicUsersError;
   } finally {
     if (seq === publicUsersSeq) {
+      musicUsersLoading = false;
       $("#public-users-retry").disabled = false;
+      renderNeteaseRecipients();
       renderMusicUsers();
       renderPublicSelected();
-      if (publicUsersReady) void ensurePublicSelectionDetails();
+      if (publicSelectionEditable()) void ensurePublicSelectionDetails();
       updateResidentAvailability();
     }
   }
@@ -1098,6 +1627,10 @@ async function loadMusicUsers() {
 
 async function selectPublicUser(guid) {
   stashPublicUser();
+  if (publicSyncAll) {
+    renderMusicUsers();
+    return;
+  }
   invalidatePublicBrowse();
   publicSelectionDetailSeq++;
   abortActivePublicDetailRequests();
@@ -1112,18 +1645,20 @@ async function selectPublicUser(guid) {
 $("#public-user").addEventListener("change", () => selectPublicUser($("#public-user").value));
 $("#public-users-retry").addEventListener("click", async () => {
   await loadMusicUsers();
-  if (publicUsersReady && publicUserGuid) await showPublicBrowser();
+  if (publicSelectionEditable()) await showPublicBrowser();
 });
 
 function anyPublicMusicboxSelection() {
   stashPublicUser();
-  const selections = configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER
-    ? Object.values(publicSelectionMap) : [publicSelection];
-  return selections.some((selection) => Array.isArray(selection) && selection.some((item) => item.provider === "musicbox"));
+  const selections = publicSyncAll
+    ? [publicSharedSelection]
+    : (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER ? Object.values(publicSelectionMap) : [publicSelection]);
+  return selections.some((selection) => Array.isArray(selection) && selection.some((item) => item.provider === "netease" || item.provider === "musicbox"));
 }
 
 function publicEntryKey(item) {
-  return [item.provider, item.source, item.provider === "musicbox" ? "playlist" : item.kind, item.id].join("|");
+  const isNetease = item.provider === "netease" || item.provider === "musicbox";
+  return [isNetease ? "netease" : item.provider, item.source, isNetease ? "playlist" : item.kind, item.id].join("|");
 }
 
 function selectedPublicEntry(item) {
@@ -1131,7 +1666,7 @@ function selectedPublicEntry(item) {
 }
 
 function setPublicSelection(item, selected) {
-  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER && (!publicUsersReady || !publicUserGuid)) return false;
+  if (!publicSelectionEditable()) return false;
   if (selected) {
     if (selectedPublicEntry(item)) return true;
     if (publicSelection.length >= 50) {
@@ -1155,14 +1690,85 @@ function setPublicSelection(item, selected) {
   return true;
 }
 
-function movePublicSelection(index, delta) {
-  const next = index + delta;
-  if (next < 0 || next >= publicSelection.length) return;
-  const items = publicSelection.splice(index, 1);
-  publicSelection.splice(next, 0, items[0]);
+// 长按拖动排序：按住 320ms 且位移不超过 10px 才抬起卡片，避免和页面滚动抢手势。
+const PUBLIC_REORDER_HOLD_MS = 320;
+const PUBLIC_REORDER_SLOP_PX = 10;
+let publicReorderSession = null;
+let publicReorderSuppressClick = false;
+
+// 返回抽走被拖项后的插入下标（0..n-1）。命中用拖动开始时的静止矩形，
+// 不能用实时 getBoundingClientRect，否则让位位移会反过来影响命中而抖动。
+function publicReorderDropIndex(from, pointerY, origins) {
+  const list = Array.isArray(origins) ? origins : [];
+  if (!Number.isInteger(from) || from < 0 || from >= list.length) return -1;
+  if (!Number.isFinite(pointerY)) return from;
+  let index = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    if (i === from) continue;
+    const entry = list[i] || {};
+    const top = Number(entry.top);
+    const height = Number(entry.height);
+    if (!Number.isFinite(top) || !Number.isFinite(height)) continue;
+    if (pointerY > top + height / 2) index += 1;
+  }
+  return index;
+}
+
+// 计算让位位移：按拖动开始时的矩形重新堆叠，返回每一项的 translateY。
+function publicReorderOffsets(from, dropIndex, origins, gap) {
+  const list = Array.isArray(origins) ? origins : [];
+  const total = list.length;
+  const offsets = new Array(total).fill(0);
+  if (!Number.isInteger(from) || from < 0 || from >= total) return offsets;
+  if (!Number.isInteger(dropIndex)) return offsets;
+  const gapPx = Number.isFinite(gap) && gap >= 0 ? gap : 8;
+  const order = [];
+  for (let i = 0; i < total; i += 1) if (i !== from) order.push(i);
+  order.splice(Math.min(Math.max(dropIndex, 0), total - 1), 0, from);
+  const tops = list.map((entry) => Number(entry && entry.top) || 0);
+  const listTop = Math.min(...tops);
+  let cursor = listTop;
+  for (const index of order) {
+    const height = Number(list[index] && list[index].height) || 0;
+    offsets[index] = cursor - tops[index];
+    cursor += height + gapPx;
+  }
+  return offsets;
+}
+
+// 只有落在列表矩形内且仍在视口内才算有效放置；其余（应用外、卡片外）一律取消。
+function publicReorderPointerInside(x, y, listRect, viewport) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  const rect = listRect || {};
+  const left = Number(rect.left);
+  const top = Number(rect.top);
+  const right = Number(rect.right);
+  const bottom = Number(rect.bottom);
+  if (![left, top, right, bottom].every(Number.isFinite)) return false;
+  if (right - left <= 0 || bottom - top <= 0) return false;
+  const view = viewport || {};
+  const width = Number(view.width);
+  const height = Number(view.height);
+  if (!(width > 0) || !(height > 0)) return false;
+  if (x < 0 || y < 0 || x > width || y > height) return false;
+  return x >= left && x <= right && y >= top && y <= bottom;
+}
+
+function reorderPublicSelectionTo(from, to) {
+  if (!publicSelectionEditable()) return false;
+  const total = publicSelection.length;
+  if (!Number.isInteger(from) || !Number.isInteger(to)) return false;
+  if (from < 0 || to < 0 || from >= total || to >= total || from === to) return false;
+  const moved = publicSelection.splice(from, 1);
+  publicSelection.splice(to, 0, moved[0]);
   stashPublicUser(true);
   renderPublicSelected();
   markDirty("公共歌单顺序已修改");
+  return true;
+}
+
+function movePublicSelection(index, delta) {
+  reorderPublicSelectionTo(index, index + delta);
 }
 
 function loadPublicMetadataStorage() {
@@ -1249,6 +1855,17 @@ function setPublicDetailCache(key, entry, isFromNetwork = false) {
   }
 }
 
+// 状态判定：idle / loading / success / error / unavailable
+// 只在 inflight 显示 loading，空 name 失败、缓存不当成功；兼容原有 _detail_failed 断言
+function publicSelectedTitle(item) {
+  if (item._name) return escapeHtml(item._name);
+  if (item._detail_status === "stopped") return "音源未运行";
+  if (item._detail_status === "unavailable") return "音源不可用";
+  if (item._detail_status === "error" || item._detail_failed) return "名称获取失败";
+  if (item._detail_status === "loading") return "正在获取歌单名称…";
+  return "等待获取歌单名称";
+}
+
 function renderPublicSelected() {
   const box = $("#public-selected");
   if (!box) return;
@@ -1262,25 +1879,10 @@ function renderPublicSelected() {
         });
       }
     }
-    // 状态判定：idle / loading / success / error / unavailable
-    // 只在 inflight 显示 loading，空 name 失败、缓存不当成功；兼容原有 _detail_failed 断言
-    let title = "";
-    if (item._name) {
-      title = escapeHtml(item._name);
-    } else if (item._detail_status === "stopped") {
-      title = "音源未运行";
-    } else if (item._detail_status === "unavailable") {
-      title = "音源不可用";
-    } else if (item._detail_status === "error" || item._detail_failed) {
-      title = "名称获取失败";
-    } else if (item._detail_status === "loading") {
-      title = "正在获取歌单名称…";
-    } else {
-      title = "等待获取歌单名称";
-    }
+    const title = publicSelectedTitle(item);
     const showRetry = item._detail_failed || ["error", "unavailable", "stopped"].includes(item._detail_status);
     return `
-    <div class="public-selected">
+    <div class="public-selected" data-public-index="${index}">
       <img src="${escapeHtml(item._cover_url || "")}" alt="" ${item._cover_url ? "" : "hidden"}>
       <div class="min">
         <b>${title}</b>
@@ -1310,7 +1912,317 @@ function renderPublicSelected() {
       updateResidentAvailability();
       renderPublicSelected(); renderPublicList(); markDirty("公共歌单选择已修改");
     }));
+  // 详情补齐会整表重绘：拖动会话仍有效时重建虚线槽与让位位移，失效则取消且不提交。
+  syncPublicReorderAfterRender();
 }
+
+/* 已选歌单长按拖动：指针事件统一鼠标与触屏，拖动期间不改数组，只在松手时提交 */
+function publicReorderViewport() {
+  if (typeof window === "undefined") return { width: 0, height: 0 };
+  return { width: Number(window.innerWidth) || 0, height: Number(window.innerHeight) || 0 };
+}
+
+function publicReorderListBox() {
+  if (typeof document === "undefined" || typeof document.querySelector !== "function") return null;
+  return document.querySelector("#public-selected");
+}
+
+function publicReorderRows() {
+  const box = publicReorderListBox();
+  if (!box || typeof box.querySelectorAll !== "function") return [];
+  return Array.from(box.querySelectorAll(".public-selected") || []);
+}
+
+// 测量前先清除 transform，避免把上一帧的让位位移当成新基线。
+function measurePublicReorderOrigins(rows) {
+  return rows.map((row) => {
+    if (row && row.style) row.style.transform = "";
+    const rect = row && typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect() : null;
+    if (!rect) return { top: 0, height: 0, left: 0, width: 0 };
+    return { top: rect.top, height: rect.height, left: rect.left, width: rect.width };
+  });
+}
+
+function measurePublicReorderGap(origins) {
+  if (!Array.isArray(origins) || origins.length < 2) return 8;
+  const gap = origins[1].top - (origins[0].top + origins[0].height);
+  if (!Number.isFinite(gap) || gap < 0 || gap >= 80) return 8;
+  return gap;
+}
+
+function publicReorderGhostHtml(item) {
+  const cover = escapeHtml(item._cover_url || "");
+  const meta = escapeHtml(PUBLIC_SOURCE_LABEL[item.source] || item.source);
+  return `<img src="${cover}" alt="" ${item._cover_url ? "" : "hidden"}>`
+    + `<div class="min"><b>${publicSelectedTitle(item)}</b><span>${meta} · `
+    + `${item.kind === "chart" ? "榜单" : "歌单"} · ${escapeHtml(String(item.id))}</span></div>`;
+}
+
+function updatePublicReorderGhost(session) {
+  const ghost = session && session.ghost;
+  if (!ghost || !ghost.style) return;
+  const left = Number(session.ghostLeft);
+  const top = Number(session.ghostTop);
+  if (!Number.isFinite(left) || !Number.isFinite(top)) return;
+  ghost.style.left = `${left}px`;
+  ghost.style.top = `${top}px`;
+  const origin = session.origins && session.origins[session.from];
+  const width = Number(origin && origin.width);
+  if (Number.isFinite(width) && width > 0) ghost.style.width = `${width}px`;
+  const item = publicSelection[session.from];
+  if (!item) return;
+  const html = publicReorderGhostHtml(item);
+  if (ghost.innerHTML !== html) ghost.innerHTML = html;
+}
+
+function createPublicReorderGhost(session) {
+  if (typeof document === "undefined" || typeof document.createElement !== "function") return;
+  const item = publicSelection[session.from];
+  if (!item) return;
+  const ghost = document.createElement("div");
+  ghost.id = "public-reorder-ghost";
+  ghost.className = "public-selected";
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.innerHTML = publicReorderGhostHtml(item);
+  if (document.body && typeof document.body.appendChild === "function") document.body.appendChild(ghost);
+  session.ghost = ghost;
+  updatePublicReorderGhost(session);
+}
+
+// 先入 DOM 再等两帧加 is-lifted，否则浮起的过渡不会播放。
+function liftPublicReorderGhost(session) {
+  const ghost = session && session.ghost;
+  if (!ghost || !ghost.classList) return;
+  const raf = typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+    ? window.requestAnimationFrame.bind(window) : null;
+  if (!raf) { ghost.classList.add("is-lifted"); return; }
+  raf(() => { if (publicReorderSession === session) ghost.classList.add("is-lifted"); });
+}
+
+function applyPublicReorderVisuals(remeasure) {
+  const session = publicReorderSession;
+  if (!session || session.phase !== "dragging") return;
+  const rows = publicReorderRows();
+  if (!rows.length || rows.length !== publicSelection.length) return;
+  if (remeasure || !Array.isArray(session.origins) || session.origins.length !== rows.length) {
+    session.origins = measurePublicReorderOrigins(rows);
+    session.gap = measurePublicReorderGap(session.origins);
+  }
+  const offsets = publicReorderOffsets(session.from, session.dropIndex, session.origins, session.gap);
+  rows.forEach((row, index) => {
+    if (row.style) row.style.transform = offsets[index] ? `translateY(${offsets[index]}px)` : "";
+    if (row.classList) row.classList.toggle("is-reorder-source", index === session.from);
+  });
+  updatePublicReorderGhost(session);
+}
+
+function syncPublicReorderAfterRender() {
+  const session = publicReorderSession;
+  if (!session) return;
+  const item = publicSelection[session.from];
+  const expected = Array.isArray(session.origins) ? session.origins.length : publicSelection.length;
+  if (!item || publicSelection.length !== expected || publicEntryKey(item) !== session.entryKey) {
+    cancelPublicReorder();
+    return;
+  }
+  if (session.phase === "dragging") applyPublicReorderVisuals(true);
+}
+
+function publicReorderTeardown(session) {
+  if (!session) return;
+  if (session.holdTimer) {
+    clearTimeout(session.holdTimer);
+    session.holdTimer = null;
+  }
+  if (session.captureEl && typeof session.captureEl.releasePointerCapture === "function") {
+    try { session.captureEl.releasePointerCapture(session.pointerId); } catch (_) {}
+  }
+  publicReorderRows().forEach((row) => {
+    if (row.style) row.style.transform = "";
+    if (row.classList) row.classList.remove("is-reorder-source");
+  });
+  const ghost = session.ghost;
+  session.ghost = null;
+  try {
+    if (ghost && ghost.parentNode && typeof ghost.parentNode.removeChild === "function") {
+      ghost.parentNode.removeChild(ghost);
+    } else if (ghost && typeof ghost.remove === "function") {
+      ghost.remove();
+    }
+  } catch (_) {}
+  if (typeof document !== "undefined" && document.body && document.body.classList) {
+    document.body.classList.remove("is-public-reordering");
+  }
+}
+
+function cancelPublicReorder() {
+  const session = publicReorderSession;
+  if (!session) return;
+  publicReorderSession = null;
+  publicReorderTeardown(session);
+}
+
+function beginPublicReorder(session) {
+  if (publicReorderSession !== session || session.phase !== "pending") return;
+  const rows = publicReorderRows();
+  if (rows.length !== publicSelection.length || !rows[session.from]) { cancelPublicReorder(); return; }
+  const origins = measurePublicReorderOrigins(rows);
+  const origin = origins[session.from];
+  if (!origin || !(origin.width > 0) || !(origin.height > 0)) { cancelPublicReorder(); return; }
+  session.origins = origins;
+  session.gap = measurePublicReorderGap(origins);
+  session.phase = "dragging";
+  session.dropIndex = session.from;
+  session.grabX = session.startX - origin.left;
+  session.grabY = session.startY - origin.top;
+  session.ghostLeft = origin.left;
+  session.ghostTop = origin.top;
+  const box = publicReorderListBox();
+  if (box && typeof box.setPointerCapture === "function") {
+    try { box.setPointerCapture(session.pointerId); session.captureEl = box; } catch (_) {}
+  }
+  createPublicReorderGhost(session);
+  if (typeof document !== "undefined" && document.body && document.body.classList) {
+    document.body.classList.add("is-public-reordering");
+  }
+  applyPublicReorderVisuals(false);
+  liftPublicReorderGhost(session);
+}
+
+// 按钮、输入和链接保持原生点击，不参与长按拖动。
+function publicReorderRowFromTarget(target) {
+  if (!target || typeof target.closest !== "function") return null;
+  if (target.closest("button, a, input, textarea, select")) return null;
+  return target.closest("#public-selected .public-selected");
+}
+
+function publicReorderPointerDown(event) {
+  if (!event) return;
+  const active = publicReorderSession;
+  if (active && active.phase === "dragging") return;
+  if (typeof event.button === "number" && event.button !== 0) return;
+  if (!publicSelectionEditable() || publicSelection.length < 2) return;
+  const row = publicReorderRowFromTarget(event.target);
+  if (!row) return;
+  const from = Number(row.dataset && row.dataset.publicIndex);
+  if (!Number.isInteger(from) || from < 0 || from >= publicSelection.length) return;
+  if (event.pointerId === undefined || event.pointerId === null) return;
+  cancelPublicReorder();
+  const session = {
+    pointerId: event.pointerId,
+    from,
+    entryKey: publicEntryKey(publicSelection[from]),
+    startX: Number(event.clientX) || 0,
+    startY: Number(event.clientY) || 0,
+    phase: "pending",
+    holdTimer: null,
+    origins: null,
+    gap: 8,
+    dropIndex: from,
+    ghost: null,
+    captureEl: null,
+    grabX: 0,
+    grabY: 0,
+    ghostLeft: 0,
+    ghostTop: 0,
+    outside: false,
+  };
+  publicReorderSession = session;
+  const timer = setTimeout(() => beginPublicReorder(session), PUBLIC_REORDER_HOLD_MS);
+  if (timer && typeof timer.unref === "function") timer.unref();
+  session.holdTimer = timer;
+}
+
+function publicReorderPointerMove(event) {
+  const session = publicReorderSession;
+  if (!session || !event || event.pointerId !== session.pointerId) return;
+  const x = Number(event.clientX);
+  const y = Number(event.clientY);
+  if (session.phase === "pending") {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (Math.hypot(x - session.startX, y - session.startY) > PUBLIC_REORDER_SLOP_PX) cancelPublicReorder();
+    return;
+  }
+  if (session.phase !== "dragging") return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  const box = publicReorderListBox();
+  const rect = box && typeof box.getBoundingClientRect === "function" ? box.getBoundingClientRect() : null;
+  const inside = publicReorderPointerInside(x, y, rect, publicReorderViewport());
+  session.outside = !inside;
+  session.ghostLeft = x - session.grabX;
+  session.ghostTop = y - session.grabY;
+  updatePublicReorderGhost(session);
+  if (!inside) return;
+  const next = publicReorderDropIndex(session.from, y, session.origins);
+  if (next < 0 || next === session.dropIndex) return;
+  session.dropIndex = next;
+  applyPublicReorderVisuals(false);
+}
+
+function finishPublicReorder(event) {
+  const session = publicReorderSession;
+  if (!session) return;
+  const from = session.from;
+  const dropIndex = session.dropIndex;
+  const entryKey = session.entryKey;
+  const box = publicReorderListBox();
+  const rect = box && typeof box.getBoundingClientRect === "function" ? box.getBoundingClientRect() : null;
+  const inside = publicReorderPointerInside(
+    Number(event && event.clientX), Number(event && event.clientY), rect, publicReorderViewport());
+  publicReorderSession = null;
+  publicReorderTeardown(session);
+  // 只有松手仍在列表内时才需要吞掉补发的 click；拖到列表外取消时不打扰后续点击。
+  publicReorderSuppressClick = inside;
+  if (!inside || dropIndex === from) return;
+  const item = publicSelection[from];
+  if (!item || publicEntryKey(item) !== entryKey) return;
+  reorderPublicSelectionTo(from, dropIndex);
+}
+
+function publicReorderPointerUp(event) {
+  const session = publicReorderSession;
+  if (!session || !event || event.pointerId !== session.pointerId) return;
+  if (session.phase === "pending") { cancelPublicReorder(); return; }
+  finishPublicReorder(event);
+}
+
+// 拖动结束的松手会补发一次 click：落在按钮上不能误删或误换页。
+function publicReorderClickGuard(event) {
+  if (!publicReorderSuppressClick) return;
+  publicReorderSuppressClick = false;
+  const box = publicReorderListBox();
+  if (!box || typeof box.contains !== "function" || !event || !box.contains(event.target)) return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  if (typeof event.stopPropagation === "function") event.stopPropagation();
+}
+
+function publicReorderContextMenu(event) {
+  const session = publicReorderSession;
+  if (!session || !event) return;
+  if (session.phase !== "dragging" && session.phase !== "pending") return;
+  if (typeof event.preventDefault === "function") event.preventDefault();
+}
+
+function publicReorderAbort() {
+  cancelPublicReorder();
+}
+
+(function installPublicReorderGestures() {
+  if (typeof document === "undefined" || typeof document.addEventListener !== "function") return;
+  document.addEventListener("pointerdown", publicReorderPointerDown, true);
+  document.addEventListener("pointermove", publicReorderPointerMove, { capture: true, passive: false });
+  document.addEventListener("pointerup", publicReorderPointerUp, true);
+  document.addEventListener("pointercancel", publicReorderAbort, true);
+  document.addEventListener("contextmenu", publicReorderContextMenu, true);
+  document.addEventListener("click", publicReorderClickGuard, true);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelPublicReorder();
+  });
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("blur", publicReorderAbort);
+  }
+})();
 
 function renderPublicList() {
   const box = $("#public-list");
@@ -1411,14 +2323,15 @@ function abortActivePublicDetailRequests() {
 }
 
 async function ensurePublicSelectionDetails() {
-  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER && (!publicUsersReady || !publicUserGuid)) return;
+  if (!publicSelectionEditable()) return;
   // Removing entries cancels only their own work. Browsing never cancels names.
   const keys = new Set(publicSelection.map(publicEntryKey));
   for (const ctrl of publicDetailAbortControllers) {
     if (!keys.has(ctrl.publicKey)) ctrl.abort();
   }
-  if (publicDetailRun && publicDetailRunUser === publicUserGuid) return publicDetailRun;
-  publicDetailRunUser = publicUserGuid;
+  const target = publicSelectionTarget();
+  if (publicDetailRun && publicDetailRunTarget === target) return publicDetailRun;
+  publicDetailRunTarget = target;
   const run = runPublicSelectionDetails();
   publicDetailRun = run;
   try {
@@ -1437,7 +2350,7 @@ async function ensurePublicSelectionDetails() {
 
 async function runPublicSelectionDetails() {
   const seq = ++publicSelectionDetailSeq;
-  const currentUserGuid = publicUserGuid;
+  const currentTarget = publicSelectionTarget();
 
   for (const item of publicSelection) {
     if (item._name) {
@@ -1467,7 +2380,7 @@ async function runPublicSelectionDetails() {
 
   return new Promise((resolve) => {
     function scheduleNext() {
-      if (seq !== publicSelectionDetailSeq || publicUserGuid !== currentUserGuid) {
+      if (seq !== publicSelectionDetailSeq || publicSelectionTarget() !== currentTarget) {
         resolve();
         return;
       }
@@ -1476,7 +2389,7 @@ async function runPublicSelectionDetails() {
         return;
       }
       while (activeWorkers < MAX_PUBLIC_DETAIL_CONCURRENCY && queueIndex < toFetch.length) {
-        if (seq !== publicSelectionDetailSeq || publicUserGuid !== currentUserGuid) {
+        if (seq !== publicSelectionDetailSeq || publicSelectionTarget() !== currentTarget) {
           resolve();
           return;
         }
@@ -1490,7 +2403,7 @@ async function runPublicSelectionDetails() {
           renderPublicSelected();
           publicDetailInflight.get(key).then(() => {
             activeWorkers--;
-            if (seq === publicSelectionDetailSeq && publicUserGuid === currentUserGuid) {
+            if (seq === publicSelectionDetailSeq && publicSelectionTarget() === currentTarget) {
               for (const it of publicSelection) {
                 if (publicEntryKey(it) === key) applyPublicDetailCache(it);
               }
@@ -1499,7 +2412,7 @@ async function runPublicSelectionDetails() {
             scheduleNext();
           }).catch(() => {
             activeWorkers--;
-            if (seq === publicSelectionDetailSeq && publicUserGuid === currentUserGuid) {
+            if (seq === publicSelectionDetailSeq && publicSelectionTarget() === currentTarget) {
               for (const it of publicSelection) {
                 if (publicEntryKey(it) === key) applyPublicDetailCache(it);
               }
@@ -1526,7 +2439,7 @@ async function runPublicSelectionDetails() {
         const fetchPromise = (async () => {
           try {
             const detail = await fetchPublicItemDetail(item, controller.signal);
-            if (seq !== publicSelectionDetailSeq || publicUserGuid !== currentUserGuid
+            if (seq !== publicSelectionDetailSeq || publicSelectionTarget() !== currentTarget
                 || !publicSelection.includes(item)) return;
             setPublicDetailCache(key, {
               name: detail.name || "",
@@ -1534,7 +2447,7 @@ async function runPublicSelectionDetails() {
               track_count: detail.track_count || 0,
             }, true);
           } catch (exc) {
-            if (seq !== publicSelectionDetailSeq || publicUserGuid !== currentUserGuid) return;
+            if (seq !== publicSelectionDetailSeq || publicSelectionTarget() !== currentTarget) return;
             if (!publicSelection.includes(item)) return;
             setPublicDetailCache(key, { failed: true, failedAt: Date.now() });
             unavailable = exc.status === 503 && /未运行|not.running|not.started/i.test(exc.message);
@@ -1543,7 +2456,7 @@ async function runPublicSelectionDetails() {
             publicDetailAbortControllers.delete(controller);
             if (publicDetailInflight.get(key) === fetchPromise) publicDetailInflight.delete(key);
             activeWorkers--;
-            if (seq === publicSelectionDetailSeq && publicUserGuid === currentUserGuid) {
+            if (seq === publicSelectionDetailSeq && publicSelectionTarget() === currentTarget) {
               for (const it of publicSelection) {
                 if (publicEntryKey(it) === key) applyPublicDetailCache(it);
               }
@@ -1640,7 +2553,8 @@ function renderPublicControls() {
     `<option value="${item.value}">${item.label}</option>`).join("");
   providerSelect.value = publicState.provider;
 
-  const channels = publicState.provider === "musicbox" ? [
+  const isNetease = publicState.provider === "netease" || publicState.provider === "musicbox";
+  const channels = isNetease ? [
     { id: "charts", name: "排行榜" }, { id: "recommend", name: "推荐歌单" },
     { id: "top", name: "热门与分类" }, { id: "highquality", name: "精品歌单" },
     { id: "account_recommend", name: "账号推荐歌单" },
@@ -1650,7 +2564,7 @@ function renderPublicControls() {
     item.id !== "account_recommend" || logged).map((item) =>
     `<option value="${item.id}">${item.name}</option>`).join("");
   if (![...channelSelect.options].some((opt) => opt.value === publicState.channel)) {
-    publicState.channel = publicState.provider === "musicbox" ? "charts" : "top";
+    publicState.channel = isNetease ? "charts" : "top";
   }
   channelSelect.value = publicState.channel;
 
@@ -1690,7 +2604,7 @@ async function loadPublicCategories(seq = publicState.seq) {
     return;
   }
   try {
-    const highquality = provider === "musicbox" && channel === "highquality";
+    const highquality = (provider === "netease" || provider === "musicbox") && channel === "highquality";
     const data = await publicApi("categories", {
       source, kind: channel === "charts" ? "chart" : "playlist",
     }, true, provider);
@@ -1946,7 +2860,7 @@ async function initPublicDefaults() {
 }
 
 async function showPublicBrowser() {
-  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER && (!publicUsersReady || !publicUserGuid)) {
+  if (!publicSelectionEditable()) {
     renderMusicUsers();
     return;
   }
@@ -1956,6 +2870,26 @@ async function showPublicBrowser() {
   const seq = await reloadPublicBrowser(true);
   if (seq === publicState.seq && saved === "musicdl") $("#public-note").textContent = "当前音源是 musicdl：它没有统一推荐歌单接口；可浏览网易/洛雪，保存后按常驻规则展示网易公共歌单。";
 }
+
+$("#public-playlists-sync-all").addEventListener("change", async () => {
+  const nextSyncAll = $("#public-playlists-sync-all").checked;
+  stashPublicUser();
+  invalidatePublicBrowse();
+  publicSelectionDetailSeq++;
+  abortActivePublicDetailRequests();
+  publicSyncAll = nextSyncAll;
+  $("#public-playlists-sync-all").checked = publicSyncAll;
+  publicSelection = publicSyncAll
+    ? publicSharedSelection
+    : (publicSelectionMap[publicUserGuid] || []);
+  renderMusicUsers();
+  renderPublicSelected();
+  updateResidentAvailability();
+  markDirty(publicSyncAll ? "公共歌单已切换为全部用户共享" : "公共歌单已切换为按用户配置");
+  if (!$("#public-playlists-enabled").checked) return;
+  if (!publicSyncAll && !publicUsersReady) await loadMusicUsers();
+  if (publicSelectionEditable()) await showPublicBrowser();
+});
 
 $("#public-playlists-enabled").addEventListener("change", async () => {
   const enabled = $("#public-playlists-enabled").checked;
@@ -1971,7 +2905,7 @@ $("#public-playlists-enabled").addEventListener("change", async () => {
     return;
   }
   if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
-    if (!publicUsersReady) await loadMusicUsers();
+    if (!publicSyncAll && !publicUsersReady) await loadMusicUsers();
   } else if (!publicSelection.length && !configPresence.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION) await initPublicDefaults();
   await showPublicBrowser();
 });
@@ -2128,7 +3062,9 @@ $("#netease-playlist-resident").addEventListener("change", () => {
   if ($("#netease-playlist-resident").checked && !$("#netease-my-playlists").checked && !publicNeedsMusicbox) {
     $("#netease-my-playlists").checked = true;
   }
+  renderNeteaseRecipients();
 });
+$("#netease-my-playlists").addEventListener("change", () => renderNeteaseRecipients());
 
 /* -------------------------------------------------------------- lx 源测试 */
 function escapeHtml(str) {
@@ -2180,8 +3116,144 @@ function lxPendingActivationCount() {
   return lxSourceList.filter((i) => i.active && !saved.has(i.url)).length;
 }
 
+function lxCpuAlertFromSource(source) {
+  if (!source || typeof source !== "object") return null;
+  const usage = source.resource_usage;
+  if (!usage || typeof usage !== "object" || usage.abnormal !== true) return null;
+  const sourceId = String(source.id || "").trim();
+  if (!sourceId) return null;
+  const finite = (value) => Number.isFinite(Number(value)) ? Number(value) : null;
+  return {
+    sourceId,
+    name: String(source.name || sourceId),
+    runtimeId: String(usage.runtime_id || source.runtime_id || ""),
+    cpuPercent: finite(usage.cpu_percent),
+    thresholdPercent: finite(usage.threshold_percent) ?? 50,
+    requiredDurationS: finite(usage.required_duration_s) ?? 180,
+    highDurationS: finite(usage.high_duration_s),
+    monitoringStatus: String(usage.monitoring_status || "unknown"),
+    detectedAt: String(usage.detected_at || ""),
+    processState: String(source.process_state || ""),
+  };
+}
+
+function syncLxCpuAlerts(sources) {
+  if (!Array.isArray(sources)) return; // 状态不可读时不能据空列表清除历史告警。
+  for (const source of sources) {
+    if (!source || typeof source !== "object") continue;
+    const sourceId = String(source.id || "").trim();
+    if (!sourceId) continue;
+    const alert = lxCpuAlertFromSource(source);
+    if (alert) {
+      lxCpuAlerts.set(sourceId, alert);
+      continue;
+    }
+    const cached = lxCpuAlerts.get(sourceId);
+    if (!cached) continue;
+    const usage = source.resource_usage;
+    const runtimeId = String((usage && usage.runtime_id) || source.runtime_id || "");
+    if (String((usage && usage.monitoring_status) || "") === "stopped"
+        || ["stopped", "disabled"].includes(String(source.process_state || ""))) {
+      lxCpuAlerts.delete(sourceId);
+      continue;
+    }
+    // 进程实例变化即重新计时；同一实例只认后端锁定状态，不能因短暂低载清除。
+    if (cached.runtimeId && runtimeId && runtimeId !== cached.runtimeId) {
+      lxCpuAlerts.delete(sourceId);
+    }
+  }
+  // 当前快照缺少某源时不能确认是停用还是状态接口暂时不完整；保留红标，
+  // 等成功停用操作、显式 stopped 状态或新 runtime_id 再清除。
+}
+
+function findLxCpuAlert(item) {
+  const sourceId = lxStableSourceId(item);
+  return sourceId ? (lxCpuAlerts.get(sourceId) || null) : null;
+}
+
+function lxCpuReadingText(alert) {
+  if (!alert) return "未知";
+  if (lxRuntimeStatusUnknown || alert.cpuPercent == null
+      || alert.monitoringStatus === "unknown") return "未知（当前读数不可用）";
+  return `${alert.cpuPercent.toFixed(1)}%（单核口径）`;
+}
+
+function lxCpuAlertHtml(item) {
+  const alert = findLxCpuAlert(item);
+  if (!alert) return "";
+  const name = escapeHtml(item.name || lxDefaultName(item.url));
+  return `<button class="lx-cpu-alert" type="button" data-cpu-source-id="${escapeHtml(alert.sourceId)}"
+      aria-label="资源异常占用：${name}，查看判定说明" title="资源异常占用">!</button>
+    <span class="lx-cpu-alert-label">资源异常占用</span>`;
+}
+
+function clearLxCpuAlertsAfterSavedConfig(result) {
+  const actions = Array.isArray(result && result.actions) ? result.actions : [];
+  if (!actions.length || !lxCpuAlerts.size) return;
+  const runtimeSources = Array.isArray(lxRuntimeSnapshot && lxRuntimeSnapshot.sources)
+    ? lxRuntimeSnapshot.sources : [];
+  const idForUrl = (url) => {
+    const raw = String(url || "");
+    if (!raw) return "";
+    const local = lxSourceList.find((item) => item && String(item.url || "") === raw);
+    const localId = local ? lxStableSourceId(local) : "";
+    if (localId) return localId;
+    const matches = runtimeSources.filter((source) => source && source.id
+      && String(source.url || "") === raw);
+    return matches.length === 1 ? String(matches[0].id) : "";
+  };
+  for (const action of actions) {
+    if (!action || action.kind !== "lx_activate" || action.op !== "deactivate" || action.ok !== true) continue;
+    const sourceId = String(action.source_id || action.id || "").trim() || idForUrl(action.url);
+    if (sourceId) lxCpuAlerts.delete(sourceId);
+  }
+  renderLxSourceList();
+}
+
+function lxCpuDetectedText(value) {
+  const text = String(value || "");
+  if (!text) return "未知";
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? text : date.toLocaleString();
+}
+
+function fillLxCpuHelp(alert) {
+  const body = $("#help-body");
+  if (!body || !alert || typeof body.querySelectorAll !== "function") return;
+  const values = {
+    source: alert.name,
+    reading: lxCpuReadingText(alert),
+    threshold: `${alert.thresholdPercent}%`,
+    required: `${alert.requiredDurationS} 秒（5 秒统计窗口）`,
+    high: alert.highDurationS == null ? "未知" : `${alert.highDurationS} 秒`,
+    detected: lxCpuDetectedText(alert.detectedAt),
+    runtime: alert.runtimeId || "未知",
+    process: alert.processState || "未知",
+  };
+  body.querySelectorAll("[data-cpu-help]").forEach((node) => {
+    const key = node.getAttribute("data-cpu-help");
+    if (key && Object.prototype.hasOwnProperty.call(values, key)) {
+      node.textContent = String(values[key]);
+    }
+  });
+}
+
+function openLxCpuHelp(item, trigger) {
+  const alert = findLxCpuAlert(item);
+  if (!alert) return;
+  openHelp("lx-source-cpu", trigger);
+  lxCpuHelpSourceId = alert.sourceId;
+  $("#help-title").textContent = "资源异常占用";
+  fillLxCpuHelp(alert);
+}
+
 function findLxRuntimeSource(item, sources) {
   const list = Array.isArray(sources) ? sources : [];
+  const itemId = String((item && (item.id || item.source_id)) || "").trim();
+  if (itemId) {
+    const byId = list.find((s) => s && String(s.id || "") === itemId);
+    if (byId) return byId;
+  }
   const itemUrl = (item && item.url) || "";
   if (itemUrl) {
     const exact = list.find((s) => s && s.url && s.url === itemUrl);
@@ -2400,6 +3472,7 @@ function renderLxSourceList() {
         <div class="lx-item-main">
           <div class="lx-item-header">
             <span class="lx-item-name">${displayName}</span>
+            ${lxCpuAlertHtml(item)}
             ${isActive || wasActive ? `<span class="lx-badge">${configLabel}</span>` : `<span class="muted">${configLabel}</span>`}
             <span class="chip"><span class="dot ${runtime && status === "success" ? "ok" : runtime && status === "failed" ? "err" : ""}"></span>${escapeHtml(runtimeLabel)}</span>
           </div>
@@ -2419,6 +3492,21 @@ function renderLxSourceList() {
   container.querySelectorAll(".lx-btn-del").forEach((btn) => {
     btn.addEventListener("click", () => deleteLxSource(parseInt(btn.dataset.idx, 10)));
   });
+  container.querySelectorAll(".lx-cpu-alert").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sourceId = String(btn.dataset.cpuSourceId || "");
+      const item = lxSourceList.find((entry) => lxStableSourceId(entry) === sourceId);
+      if (item) openLxCpuHelp(item, btn);
+    });
+  });
+  // 轮询重绘会替换按钮节点；弹窗仍开着时把返回焦点改绑到新节点。
+  if (lxCpuHelpSourceId && !$("#help-modal").hidden) {
+    const replacement = Array.from(container.querySelectorAll(".lx-cpu-alert"))
+      .find((btn) => String(btn.dataset.cpuSourceId || "") === lxCpuHelpSourceId);
+    helpReturnFocus = replacement || container;
+    const alert = lxCpuAlerts.get(lxCpuHelpSourceId);
+    if (alert) fillLxCpuHelp(alert);
+  }
 }
 
 function activateLxSource(idx) {
@@ -2514,8 +3602,31 @@ async function lxAfterUpload(r) {
   if (scriptName && $("#lx-name") && !$("#lx-name").value.trim()) {
     $("#lx-name").value = scriptName;
   }
-  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   syncLxAddButton();
+  if (d.replaced) {
+    // 同名源已在后端就地更新为新版本（URL 不变）；按后台运行状态与列表状态提示下一步，不改配置不标脏
+    const item = lxSourceList.find((entry) => entry.url === (d.url || ""));
+    const from = d.previous_version ? `v${d.previous_version}` : "旧版本";
+    const to = d.meta && d.meta.version ? `v${d.meta.version}` : "新版本";
+    // running：替换前该源在后台是启用的，新版本已是当前运行进程；否则要保存后才启用
+    let next;
+    if (!item) {
+      next = d.running
+        ? "，新版本已在后台生效；它不在当前列表里，点「添加」重新加入，否则保存后会被停用"
+        : "，请点「添加」加入列表后保存启用";
+    } else if (d.running) {
+      next = item.active ? "，新版本已生效"
+        : "，新版本已在后台生效；它在列表里是未激活状态，要继续使用请点「激活」再保存";
+    } else {
+      next = item.active ? "，点「保存」后启用新版本（没有保存按钮时，先把「激活」关掉再打开）"
+        : "，该源当前未启用，点「激活」并保存后生效";
+    }
+    $("#lx-upload-note").textContent = `已替换同名源：${scriptName}（${from} → ${to}）${next}`;
+    toast(`已用新版本替换「${scriptName}」（${from} → ${to}）`, "ok");
+    void loadStatus(); // 立即刷新运行快照，概览卡片同步显示新版本号
+    return;
+  }
+  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   toast("脚本已上传，请点「测试」验证，确认可用后点「添加」加入列表", "ok");
 }
 
@@ -2618,7 +3729,7 @@ const DIR_FIELDS = [
   { input: "#dir-download", pick: "#dir-download-pick", check: "#dir-download-check", label: "下载目录" },
 ];
 $("#download-layout").addEventListener("change", () => {
-  markDirty("存放方式需保存后生效；已有歌曲可稍后点击「整理」调整");
+  markDirty("文件夹归类方式需保存后生效；已有歌曲可稍后点击「整理」调整");
 });
 let _fsCheckSeq = 0;                // 防抖竞态：只采纳最后一次输入的校验结果
 const _authorizedDirs = new Set();  // authorizeUserFile 每个路径只尝试一次，避免重复弹授权框
@@ -2712,7 +3823,7 @@ DIR_FIELDS.forEach(bindDirField);
 })();
 
 /* -------------------------------------------------------------- 表单脏标记 */
-["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
+["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
   $(sel).addEventListener("input", () => markDirty()));
 ["#llm-liked", "#llm-daily"].forEach((sel) => $(sel).addEventListener("change", () => {
   updateLlmLikedSettings();
@@ -3043,7 +4154,16 @@ async function checkUpdate() {
 // 有新版本则红点常亮（两处"关于"入口 + 关于页 NEW 标记），不因查看而清除
 function renderUpdateBadge() {
   const has = !!(updateInfo && updateInfo.has_update);
-  $$(".nav-dot").forEach((el) => { el.hidden = !has; });
+  $$(".nav-dot").forEach((el) => {
+    el.hidden = !has;
+    if (!el._updateBound) {
+      el._updateBound = true;
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openUpdateModal();
+      });
+    }
+  });
   $("#about-new").hidden = !has;
 }
 
@@ -3051,6 +4171,10 @@ function fmtDate(iso) {
   const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(iso || ""));
   return m ? m[1] : "-";
 }
+
+let updateTargetSnapshot = null;
+let selfUpdateJobId = null;
+let selfUpdatePollTimer = null;
 
 function openUpdateModal() {
   if (!updateInfo || !updateInfo.has_update) return;
@@ -3062,6 +4186,190 @@ function openUpdateModal() {
   // 升级跳转跟随检查源：GitHub 查到跳 GitHub release 页，Gitee 查到跳 Gitee 发行版页
   $("#update-upgrade-btn").href = latest.html_url || "#";
   $("#update-modal").hidden = false;
+
+  // 重置弹窗内动态区域
+  $("#update-modal-prompt").hidden = true;
+  $("#update-modal-error").hidden = true;
+  $("#update-modal-progress").hidden = !selfUpdateJobId;
+  $("#update-install-btn").hidden = true;
+  $("#update-install-btn").disabled = false;
+  $("#update-upgrade-btn").hidden = false;
+
+  if (selfUpdateJobId) {
+    $("#update-upgrade-btn").hidden = true;
+    return;
+  }
+
+  // 异步解析安装目标与架构匹配（若失败或为直连 501 则降级展示手动升级外链）
+  const tagStr = String(latest.tag_name || latest.version || "").trim();
+  if (!tagStr) return;
+  const tag = tagStr.startsWith("v") ? tagStr : `v${tagStr}`;
+  api(`/api/self-update/target?tag=${encodeURIComponent(tag)}`).then((res) => {
+    if (res && res.ok && res.target) {
+      updateTargetSnapshot = res.target;
+      const verText = formatVersionLabel(res.target.tag || res.target.formal_base);
+      const installVer = res.target.install_version || res.target.formal_base;
+      $("#update-modal-prompt").textContent = `是否下载并安装 ${verText}（安装版本 ${installVer}）？`;
+      $("#update-modal-prompt").hidden = false;
+      $("#update-install-btn").hidden = false;
+      $("#update-install-btn").disabled = false;
+      $("#update-upgrade-btn").hidden = true;
+    }
+  }).catch(() => {
+    $("#update-upgrade-btn").hidden = false;
+  });
+}
+
+async function startSelfUpdate() {
+  if (!updateTargetSnapshot || !updateTargetSnapshot.target_id) return;
+  $("#update-install-btn").disabled = true;
+  $("#update-install-btn").hidden = true;
+  $("#update-upgrade-btn").hidden = true;
+  $("#update-modal-prompt").hidden = true;
+  $("#update-modal-error").hidden = true;
+  $("#update-modal-progress").hidden = false;
+  $("#update-progress-phase").textContent = "正在提交更新任务...";
+  $("#update-progress-bar").style.width = "0%";
+  $("#update-progress-detail").textContent = "准备中...";
+
+  try {
+    const res = await api("/api/self-update", {
+      method: "POST",
+      body: JSON.stringify({
+        target_id: updateTargetSnapshot.target_id,
+        confirm: true,
+      }),
+    });
+    if (res && res.ok && res.job) {
+      selfUpdateJobId = res.job.id;
+      try { localStorage.setItem("fnmusic_self_update_job_id", selfUpdateJobId); } catch (_) {}
+      pollSelfUpdate(selfUpdateJobId);
+    } else {
+      throw new Error((res && res.error) || "创建更新任务失败");
+    }
+  } catch (err) {
+    $("#update-modal-progress").hidden = true;
+    $("#update-modal-error").hidden = false;
+    $("#update-error-text").textContent = err.message || "启动更新失败";
+    $("#update-install-btn").disabled = false;
+    $("#update-install-btn").hidden = false;
+  }
+}
+
+function pollSelfUpdate(jobId) {
+  if (selfUpdatePollTimer) clearTimeout(selfUpdatePollTimer);
+
+  const phaseLabels = {
+    downloading: "正在下载更新包",
+    verifying: "正在校验安装包哈希值",
+    backing_up: "正在备份配置与持久数据",
+    staging: "正在暂存安装包到应用中心",
+    installing: "正在执行原生升级，服务可能短暂重启",
+    restarting: "正在等待服务重启恢复",
+  };
+
+  async function step() {
+    try {
+      const res = await api(`/api/self-update/jobs/${jobId}`);
+      if (!res || !res.ok || !res.job) {
+        throw new Error("查询任务失败");
+      }
+      const job = res.job;
+      const phase = job.phase || "";
+      const status = job.status || "";
+
+      let phaseText = phaseLabels[phase] || "处理中...";
+      if (phase === "downloading" && job.source) {
+        phaseText += ` (${job.source === "gitee" ? "Gitee" : "GitHub"})`;
+      }
+      $("#update-progress-phase").textContent = phaseText;
+
+      if (phase === "downloading") {
+        const dl = Number(job.downloaded_bytes || 0);
+        const total = Number(job.total_bytes || 0);
+        if (total > 0) {
+          const pct = Math.min(100, Math.round((dl / total) * 100));
+          $("#update-progress-bar").style.width = pct + "%";
+          $("#update-progress-detail").textContent =
+            `${(dl / 1024 / 1024).toFixed(1)} MB / ${(total / 1024 / 1024).toFixed(1)} MB (${pct}%)`;
+        } else {
+          $("#update-progress-detail").textContent = `${(dl / 1024 / 1024).toFixed(1)} MB`;
+        }
+      } else {
+        $("#update-progress-bar").style.width = "100%";
+        $("#update-progress-detail").textContent = status === "completed" ? "已完成" : "请稍候...";
+      }
+
+      if (status === "completed") {
+        $("#update-progress-phase").textContent = "升级成功，正在刷新页面...";
+        selfUpdateJobId = null;
+        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
+        setTimeout(() => { window.location.reload(); }, 3000);
+        return;
+      }
+
+      if (status === "failed") {
+        selfUpdateJobId = null;
+        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
+        $("#update-modal-progress").hidden = true;
+        $("#update-modal-error").hidden = false;
+        const msg = job.message || "";
+        if (msg.includes("下载失败") || msg.includes("GitHub 下载最新版本") || msg.includes("所有下载源均失败")) {
+          $("#update-error-text").textContent = "下载失败，请到 GitHub 下载最新版本。";
+          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
+          $("#update-error-link").hidden = false;
+        } else {
+          $("#update-error-text").textContent = `升级失败: ${msg || "未知错误"}`;
+          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
+          $("#update-error-link").hidden = false;
+        }
+        $("#update-install-btn").disabled = false;
+        $("#update-install-btn").hidden = false;
+        $("#update-install-btn").textContent = "重试下载并安装";
+        return;
+      }
+
+      if (status === "unknown") {
+        selfUpdateJobId = null;
+        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
+        $("#update-modal-progress").hidden = true;
+        $("#update-modal-error").hidden = false;
+        $("#update-error-text").textContent = `安装结果待确认: ${job.message || "请前往飞牛应用中心查看状态"}`;
+        $("#update-error-link").hidden = true;
+        return;
+      }
+
+      const pollInterval = (typeof window !== "undefined" && typeof window.SELF_UPDATE_POLL_INTERVAL === "number")
+        ? window.SELF_UPDATE_POLL_INTERVAL
+        : 1500;
+      selfUpdatePollTimer = setTimeout(step, pollInterval);
+    } catch (_) {
+      const errInterval = (typeof window !== "undefined" && typeof window.SELF_UPDATE_POLL_INTERVAL === "number")
+        ? window.SELF_UPDATE_POLL_INTERVAL
+        : 2000;
+      selfUpdatePollTimer = setTimeout(step, errInterval);
+    }
+  }
+
+  step();
+}
+
+if (typeof window !== "undefined") {
+  window.pollSelfUpdate = pollSelfUpdate;
+  window.startSelfUpdate = startSelfUpdate;
+}
+
+async function checkActiveSelfUpdateJob() {
+  try {
+    const res = await api("/api/self-update");
+    if (res && res.ok && res.job) {
+      if (res.job.status === "queued" || res.job.status === "running") {
+        selfUpdateJobId = res.job.id;
+        openUpdateModal();
+        pollSelfUpdate(selfUpdateJobId);
+      }
+    }
+  } catch (_) {}
 }
 
 function closeUpdateModal() {
@@ -3069,6 +4377,9 @@ function closeUpdateModal() {
 }
 
 $("#about-new").addEventListener("click", openUpdateModal);
+$("#update-install-btn").addEventListener("click", () => {
+  startSelfUpdate().catch(() => {});
+});
 $("#update-cancel-btn").addEventListener("click", closeUpdateModal);
 $("#update-modal").addEventListener("click", (ev) => {
   if (ev.target === ev.currentTarget) closeUpdateModal();  // 点遮罩空白处关闭
@@ -3202,6 +4513,336 @@ window.addEventListener("keydown", (ev) => {
 });
 
 /* ------------------------------------------------------ 下载目录整理 Beta */
+function parseUserMap(raw) {
+  try {
+    const value = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function absoluteDirError(label, path) {
+  if (!path) return "";
+  if (!path.startsWith("/") || path.split("/").includes("..") || /[\u0000-\u001f\u007f]/.test(path)) {
+    return label + "必须是以 / 开头的绝对路径，且不能包含 .. 或控制字符";
+  }
+  return "";
+}
+
+function scanAdminPasswordUpdate() {
+  if (!configSchema.FNMUSIC_SCAN_ADMIN_PASSWORD || !$("#scan-admin-password")) return {};
+  if (scanAdminPasswordClear) return { FNMUSIC_SCAN_ADMIN_PASSWORD: "" };
+  if (!scanAdminPasswordDirty) return {};
+  return { FNMUSIC_SCAN_ADMIN_PASSWORD: $("#scan-admin-password").value };
+}
+
+function userDirInput(guid) {
+  return Array.from(document.querySelectorAll("[data-user-dir]")).find((el) => el.dataset.userDir === guid) || null;
+}
+
+function userStorageConfigPatch() {
+  if (!userStorageReady) return {};
+  const directories = {};
+  const scans = {};
+  for (const row of document.querySelectorAll("[data-user-row]")) {
+    const guid = row.dataset.userRow;
+    const dir = (userDirInput(guid) || {}).value || "";
+    directories[guid] = dir.trim() || null;
+    const mode = (row.querySelector("[data-user-scan-mode]") || {}).value || "inherit";
+    if (mode === "disable") scans[guid] = "";
+    else if (mode === "override") scans[guid] = (row.querySelector("[data-user-scan-value]") || {}).value.trim();
+    else scans[guid] = null;
+  }
+  for (const row of document.querySelectorAll("[data-stale-delete]:checked")) {
+    directories[row.dataset.staleDelete] = null;
+    scans[row.dataset.staleDelete] = null;
+  }
+  const patch = {};
+  if (configSchema.FNMUSIC_TEE_SAVE_DIR_BY_USER) patch.FNMUSIC_TEE_SAVE_DIR_BY_USER = directories;
+  if (configSchema.FNMUSIC_LIBRARY_SCAN_BY_USER) patch.FNMUSIC_LIBRARY_SCAN_BY_USER = scans;
+  return patch;
+}
+
+function validateUserStoragePatch(values) {
+  const directories = values.FNMUSIC_TEE_SAVE_DIR_BY_USER || {};
+  const scans = values.FNMUSIC_LIBRARY_SCAN_BY_USER || {};
+  for (const path of Object.values(directories)) {
+    if (path == null) continue;
+    const error = absoluteDirError("用户下载目录", path);
+    if (error) throw new Error(error);
+  }
+  for (const row of document.querySelectorAll("[data-user-row]")) {
+    if ((row.querySelector("[data-user-scan-mode]") || {}).value !== "override") continue;
+    const value = scans[row.dataset.userRow];
+    if (!value) throw new Error("选择单独设置扫描时必须填写扫描配置");
+    if (/[\u0000-\u001f\u007f]/.test(value)) throw new Error("扫描配置包含控制字符");
+  }
+}
+
+function scanOutcomeText(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s === "ok") return "扫描成功";
+  if (s === "pending") return "等待扫描…";
+  if (s === "running") return "扫描进行中…";
+  if (s === "sending") return "正在发送扫描请求…";
+  if (s === "disabled") return "未配置/已禁用";
+  if (s === "exception") return "发送异常";
+  if (s === "business_unconfirmed") return "官方业务码未确认";
+  if (s === "invalid_json") return "官方响应非 JSON";
+  if (s === "response_too_large") return "官方响应超限";
+  if (s.startsWith("admin_")) return `管理员登录失败（${s.slice(6)}）`;
+  if (s.startsWith("http_")) return `官方响应 HTTP ${s.slice(5)}`;
+  return s; // 未知码原样展示
+}
+
+function formatScanTime(epoch) {
+  const n = Number(epoch);
+  if (!n || !isFinite(n) || n <= 0) return "";
+  const d = new Date(n * 1000);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (x) => String(x).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
+       + `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function scanStatusLine(user) {
+  const raw = String((user && user.scan_status) || "").trim();
+  if (!raw) return "尚无结果";
+  const text = scanOutcomeText(raw);
+  const formatted = formatScanTime(user.scan_last_at);
+  const time = formatted ? ` · ${formatted}` : "";
+  if (raw === "ok" || raw === "pending" || raw === "running" || raw === "sending" || raw === "disabled") {
+    return text + time;
+  }
+  return `扫描失败：${text}${time}`;
+}
+
+// 升级后启动时自动改名的结果（#154）。本次启动没有改名、冲突或推迟时返回空串。
+// 路径来自服务端记录，按文本转义后再拼进页面。
+function renderUserDirMigration(migration) {
+  if (!migration || typeof migration !== "object") return "";
+  const migrated = Array.isArray(migration.migrated) ? migration.migrated : [];
+  const conflicts = Array.isArray(migration.conflicts) ? migration.conflicts : [];
+  const deferred = Array.isArray(migration.deferred) ? migration.deferred : [];
+  if (!migrated.length && !conflicts.length && !deferred.length) return "";
+  let html = "";
+  if (migrated.length) {
+    // 目录改名后飞牛音乐登记的旧路径会失效，必须重扫曲库；启动时只有管理员扫描能自动触发
+    const scan = migration.scan_requested
+      ? "已自动请求飞牛音乐重新扫描曲库。"
+      : "请手动在飞牛音乐中重新扫描曲库。";
+    html += `<p class="hint">升级后已把 ${migrated.length} 个用户目录改为「用户名.标识」命名，已保存的歌曲引用同步更新。${scan}</p>`;
+  }
+  if (deferred.length) {
+    // 飞牛音乐没运行或曲库未能确认时本次不改名，下次启动自动继续；目录照常可用
+    html += `<p class="hint">有 ${deferred.length} 个用户目录本次未改名：飞牛音乐未运行，或暂时无法确认曲库。飞牛音乐运行后重启本扩展，会自动继续；期间歌曲照常使用。</p>` +
+      `<p class="hint">${deferred.map((path) => escapeHtml(String(path))).join("<br>")}</p>`;
+  }
+  if (conflicts.length) {
+    html += `<p class="hint warning">有 ${conflicts.length} 个用户目录未能自动改名，文件原样保留。飞牛音乐运行时重启本扩展会再试一次；仍未改名的请人工处理：<br>` +
+      conflicts.map((path) => escapeHtml(String(path))).join("<br>") + "</p>";
+  }
+  return html;
+}
+
+function renderUserStorage() {
+  const list = $("#user-storage-list");
+  const staleBox = $("#user-storage-stale");
+  const organizeUser = $("#organize-user");
+  const organizeField = $("#organize-user-field");
+  if (!list || !staleBox) return;
+  const enabled = Boolean($("#tee-save-by-user") && $("#tee-save-by-user").checked);
+  if (organizeField) organizeField.hidden = !enabled;
+  if (!userStorageReady || !userStorageStatus) {
+    list.textContent = enabled
+      ? ("用户目录状态不可用：" + (userStorageError || "未知错误") + "。本次保存不会修改各用户目录和扫描配置。")
+      : "";
+    staleBox.textContent = "";
+    if (organizeUser) organizeUser.innerHTML = "";
+    return;
+  }
+  const users = Array.isArray(userStorageStatus.users) ? userStorageStatus.users : [];
+  if (organizeUser) {
+    const previous = organizeUser.value;
+    organizeUser.innerHTML = users.map((user) =>
+      `<option value="${escapeHtml(user.guid)}">${escapeHtml(user.name || user.guid)}</option>`).join("");
+    if (previous && Array.from(organizeUser.options).some((option) => option.value === previous)) {
+      organizeUser.value = previous;
+    }
+  }
+  // 改名结果与开关状态无关：关闭按用户保存时，管理员同样需要看到重扫提示和未改名的目录
+  const migrationHtml = renderUserDirMigration(userStorageStatus.dir_migration);
+  if (!enabled) {
+    list.textContent = "";
+    staleBox.innerHTML = migrationHtml;
+    return;
+  }
+  list.innerHTML = users.map((user) => {
+    const custom = savedUserDirs[user.guid] || "";
+    const hasScan = Object.prototype.hasOwnProperty.call(savedUserScans, user.guid);
+    const scan = hasScan ? savedUserScans[user.guid] : null;
+    const mode = scan == null ? "inherit" : (String(scan).trim() ? "override" : "disable");
+    const writable = user.root_writable ? "可写" : (user.root_exists ? "存在但不可写" : "目录尚不可用");
+    return `<div class="user-storage-row" data-user-row="${escapeHtml(user.guid)}">
+      <div class="user-storage-head"><b>${escapeHtml(user.name || "未命名用户")}</b><span class="user-storage-meta">${escapeHtml(user.role || "")}</span></div>
+      <div class="user-storage-status">有效目录：${escapeHtml(user.root || "-")} · ${writable}</div>
+      <div class="user-storage-status">最近扫描：${escapeHtml(scanStatusLine(user))}</div>
+      <label class="field"><span>自定义目录（留空恢复自动目录）</span>
+        <input class="input" data-user-dir="${escapeHtml(user.guid)}" value="${escapeHtml(custom)}" placeholder="留空使用自动目录">
+      </label>
+      <div class="user-storage-actions">
+        <button class="btn" type="button" data-user-dir-pick="${escapeHtml(user.guid)}">从 NAS 选择</button>
+        <button class="btn" type="button" data-user-scan="${escapeHtml(user.guid)}">扫描此用户</button>
+      </div>
+      <label class="field"><span>曲库扫描</span>
+        <select class="input" data-user-scan-mode="${escapeHtml(user.guid)}">
+          <option value="inherit"${mode === "inherit" ? " selected" : ""}>继承全局扫描</option>
+          <option value="disable"${mode === "disable" ? " selected" : ""}>显式禁用</option>
+          <option value="override"${mode === "override" ? " selected" : ""}>单独设置</option>
+        </select>
+      </label>
+      <label class="field"><span>单独扫描配置</span>
+        <input class="input" data-user-scan-value="${escapeHtml(user.guid)}" value="${escapeHtml(mode === "override" ? scan : "")}" placeholder="路径|JSON正文"${mode === "override" ? "" : " hidden"}>
+      </label>
+    </div>`;
+  }).join("") || "没有读取到飞牛音乐用户。";
+  const stale = Array.isArray(userStorageStatus.stale_user_guids) ? userStorageStatus.stale_user_guids : [];
+  staleBox.innerHTML = migrationHtml + (stale.length
+    ? "以下配置对应的用户已不在飞牛音乐中。勾选后保存才会删除配置，不会删除已保存的歌曲。" +
+      stale.map((guid) => `<label class="user-storage-stale-row"><input type="checkbox" data-stale-delete="${escapeHtml(guid)}">删除失效用户 ${escapeHtml(guid)} 的目录和扫描配置</label>`).join("")
+    : "");
+}
+
+async function loadUserStorage({ abortIfDirty = false } = {}) {
+  const initialEditRevision = editRevision;
+  if (abortIfDirty && dirty) return false;
+  if (!configSchema.FNMUSIC_TEE_SAVE_BY_USER || !$("#user-storage-list")) {
+    userStorageReady = false;
+    renderUserStorage();
+    return true;
+  }
+  try {
+    const response = await api("/api/maintenance/user-storage");
+    if (abortIfDirty && (dirty || editRevision !== initialEditRevision)) return false;
+    if (!response || response.ok !== true || !Array.isArray(response.users)) {
+      throw new Error((response && response.error) || "用户目录响应无效");
+    }
+    userStorageStatus = response;
+    userStorageReady = true;
+    userStorageError = "";
+  } catch (exc) {
+    if (abortIfDirty && (dirty || editRevision !== initialEditRevision)) return false;
+    userStorageStatus = null;
+    userStorageReady = false;
+    userStorageError = exc.message;
+  }
+  renderUserStorage();
+  return true;
+}
+
+function maintenanceSucceeded(response) {
+  return Boolean(response) && response.ok === true;
+}
+
+async function testScanAdmin() {
+  const status = $("#scan-admin-status");
+  if (!status) return;
+  status.textContent = "正在测试已保存的管理员登录…";
+  try {
+    const response = await api("/api/maintenance/scan-admin-test", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    if (!maintenanceSucceeded(response)) throw new Error((response && response.error) || "管理员登录测试响应无效");
+    status.textContent = "管理员登录测试成功";
+  } catch (exc) {
+    status.textContent = "管理员登录测试失败：" + exc.message;
+  }
+}
+
+async function scanOneUser(guid) {
+  const status = $("#scan-admin-status");
+  if (status) status.textContent = "正在提交用户扫描…";
+  try {
+    const response = await api("/api/maintenance/scan-user", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_guid: guid }),
+    });
+    const at = response && response.tested_at ? ` · ${formatScanTime(response.tested_at)}` : "";
+    if (!maintenanceSucceeded(response)) throw new Error((response && response.error || "用户扫描响应无效") + at);
+    if (status) status.textContent = "用户扫描已确认" + at;
+    await loadUserStorage();
+  } catch (exc) {
+    if (status) status.textContent = "用户扫描失败：" + exc.message;
+  }
+}
+
+function bindUserStorageControls() {
+  const list = $("#user-storage-list");
+  const staleBox = $("#user-storage-stale");
+  if (list) {
+    list.addEventListener("input", (ev) => {
+      if (ev.target && ev.target.matches && ev.target.matches("[data-user-dir], [data-user-scan-value]")) markDirty();
+    });
+    list.addEventListener("change", (ev) => {
+      const mode = ev.target && ev.target.matches && ev.target.matches("[data-user-scan-mode]") ? ev.target : null;
+      if (!mode) return;
+      const row = mode.closest("[data-user-row]");
+      const input = row && row.querySelector("[data-user-scan-value]");
+      if (input) input.hidden = mode.value !== "override";
+      markDirty();
+    });
+    list.addEventListener("click", async (ev) => {
+      const pick = ev.target && ev.target.closest && ev.target.closest("[data-user-dir-pick]");
+      const scan = ev.target && ev.target.closest && ev.target.closest("[data-user-scan]");
+      if (pick) {
+        const sdk = await loadTrimSdk();
+        if (!sdk) { toast("当前环境不支持 NAS 目录选择（直连 8774 时请直接粘贴路径）", "fail"); return; }
+        try {
+          const result = await sdk.pickUserFile({
+            directory: true, title: "选择用户下载目录", okText: "选择",
+            sidebarGroup: ["myFiles", "otherShare", "favorites"],
+          });
+          const paths = (result && result.data) || [];
+          const input = userDirInput(pick.dataset.userDirPick);
+          if (paths.length && input) {
+            input.value = paths[0];
+            markDirty();
+          }
+        } catch (exc) {
+          toast("NAS 目录选择失败：" + exc.message, "fail");
+        }
+      } else if (scan) {
+        await scanOneUser(scan.dataset.userScan);
+      }
+    });
+  }
+  if (staleBox) staleBox.addEventListener("change", () => markDirty());
+  if ($("#tee-save-by-user")) $("#tee-save-by-user").addEventListener("change", () => {
+    markDirty();
+    renderUserStorage();
+  });
+  if ($("#scan-admin-username")) $("#scan-admin-username").addEventListener("input", () => markDirty());
+  if ($("#scan-admin-device-id")) $("#scan-admin-device-id").addEventListener("input", () => markDirty());
+  if ($("#scan-admin-password")) $("#scan-admin-password").addEventListener("input", () => {
+    scanAdminPasswordDirty = true;
+    scanAdminPasswordClear = false;
+    markDirty();
+  });
+  if ($("#scan-admin-password-clear")) $("#scan-admin-password-clear").addEventListener("click", () => {
+    scanAdminPasswordClear = true;
+    scanAdminPasswordDirty = false;
+    if ($("#scan-admin-password")) {
+      $("#scan-admin-password").value = "";
+      $("#scan-admin-password").placeholder = "保存后清除已保存密码";
+    }
+    markDirty("将清除已保存的扫描管理员密码");
+  });
+  if ($("#scan-admin-test")) $("#scan-admin-test").addEventListener("click", () => { testScanAdmin(); });
+}
+bindUserStorageControls();
+
 let organizeInfo = null;
 let organizeConfirmation = null;
 let organizeJob = null;
@@ -3250,9 +4891,16 @@ function acceptOrganizeJob(response) {
 async function loadOrganizeStatus() {
   try {
     const response = await api(ORGANIZE_PATH);
-    if (!response || response.ok !== true || typeof response.root !== "string" ||
-        !DOWNLOAD_LAYOUT_LABELS[response.layout]) throw new Error("整理状态响应格式无效");
-    organizeInfo = { root: response.root, layout: response.layout };
+    if (!response || response.ok !== true || !DOWNLOAD_LAYOUT_LABELS[response.layout]) {
+      throw new Error("整理状态响应格式无效");
+    }
+    if (response.requires_user === true) {
+      organizeInfo = { root: "", layout: response.layout, requiresUser: true };
+    } else if (typeof response.root !== "string" || !response.root) {
+      throw new Error("整理状态响应格式无效");
+    } else {
+      organizeInfo = { root: response.root, layout: response.layout, requiresUser: false };
+    }
     if (response.job) acceptOrganizeJob(response);
   } catch (exc) {
     organizeInfo = null;
@@ -3284,9 +4932,13 @@ function closeOrganizeModal() {
 function organizeSettingsSaved() {
   const savedLayout = configValues.FNMUSIC_DOWNLOAD_LAYOUT || "flat";
   const savedDir = (configValues.FNMUSIC_TEE_SAVE_DIR || "").trim();
-  return ($("#download-layout").value || "flat") === savedLayout &&
-    $("#dir-download").value.trim() === savedDir &&
-    organizeInfo && organizeInfo.layout === savedLayout;
+  if (($("#download-layout").value || "flat") !== savedLayout) return false;
+  if ($("#dir-download").value.trim() !== savedDir) return false;
+  if (!organizeInfo || organizeInfo.layout !== savedLayout) return false;
+  if (!organizeInfo.requiresUser) return true;
+  const guid = ($("#organize-user") && $("#organize-user").value) || "";
+  const input = userDirInput(guid);
+  return Boolean(guid) && Boolean(input) && input.value.trim() === (savedUserDirs[guid] || "");
 }
 
 async function openOrganizeModal() {
@@ -3299,8 +4951,21 @@ async function openOrganizeModal() {
   await loadOrganizeStatus();
   if (!organizeInfo) return;
   if (organizeJob && organizeJob.status === "running") return;
+  if (organizeInfo.requiresUser) {
+    if (!await loadUserStorage({ abortIfDirty: true })) {
+      toast("请先保存未保存的更改，再执行整理", "fail");
+      return;
+    }
+    const guid = ($("#organize-user") && $("#organize-user").value) || "";
+    const user = ((userStorageStatus && userStorageStatus.users) || []).find((item) => item.guid === guid);
+    if (!user || typeof user.root !== "string" || !user.root) {
+      toast("请先选择一个可整理的用户目录", "fail");
+      return;
+    }
+    organizeInfo = { ...organizeInfo, root: user.root, userGuid: guid };
+  }
   if (!organizeSettingsSaved()) {
-    toast("请先保存下载目录和存放方式，再执行整理", "fail");
+    toast("请先保存下载目录和文件夹归类方式，再执行整理", "fail");
     return;
   }
   const label = DOWNLOAD_LAYOUT_LABELS[organizeInfo.layout];
@@ -3317,7 +4982,7 @@ async function startOrganize() {
   if ($("#organize-modal").hidden || organizeSubmitting || !organizeConfirmation) return;
   if (!organizeSettingsSaved()) {
     closeOrganizeModal();
-    toast("请先保存下载目录和存放方式，再执行整理", "fail");
+    toast("请先保存下载目录和文件夹归类方式，再执行整理", "fail");
     return;
   }
   if (organizeJob && organizeJob.status === "running") {
@@ -3340,6 +5005,7 @@ async function startOrganize() {
         confirm_beta: true,
         root: confirmed.root,
         layout: confirmed.layout,
+      ...(confirmed.userGuid ? { user_guid: confirmed.userGuid } : {}),
       }),
     }));
   } catch (exc) {
@@ -3363,8 +5029,10 @@ $("#organize-modal").addEventListener("click", (ev) => {
   await loadConfig();
   await loadStatus();
   await loadOrganizeStatus();
+  checkActiveSelfUpdateJob().catch(() => {});  // 恢复可能仍在执行的自更新任务
   checkUpdate();  // 进页面即查（后端 TTL 缓存兜住 GitHub 限额），不阻塞启动
   await loadPlatforms(false);  // 页面加载不自动拉起预览进程，等用户点选音源
+  void checkActiveConfigJob();
   if ($("#public-playlists-enabled").checked) await showPublicBrowser();
   setInterval(loadStatus, 15000);
 })();

@@ -38,14 +38,16 @@ from musicdl import musicdl  # noqa: E402
 # worker 也是从 musicdl-service 目录启动，两个进程共用同一份 search_core
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import search_core  # noqa: E402  归一化与媒体履约判据（worker 与 API 共用同一份）
+import search_engines  # noqa: E402  搜索接口 + 旧版/新版（官方聚合）双引擎
 from hardening import AdaptiveTimeout, SearchCache, SourceBreaker, SingleFlight, SourceBulkhead, SourceBusy, SearchProgress  # noqa: E402
 
 # 复用仓库根（容器内 /srv）的 proxy.env_merge 解析 .env；独立运行无仓库结构时退回纯环境变量
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 try:
-    from proxy.env_merge import parse_env_file  # noqa: E402
+    from proxy.env_merge import parse_env_file, resolve_musicdl_official_search  # noqa: E402
 except ImportError:
     parse_env_file = None
+    resolve_musicdl_official_search = None
 
 # 统一日志：主进程把诊断落盘到 logs/musicdl.log（脱敏、轮转、保留与 proxy 一致），
 # 管理页日志包按文件名自动收录。独立运行无 fnlog 时退回纯 stdout/stderr。
@@ -110,23 +112,25 @@ _DIRECT_SELECTIONS: dict[str, dict] = {}
 
 CONF = {
     "sources": _CONF_SOURCES,
-    "search_timeout": float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "12")),
+    "search_timeout": float(os.environ.get("MUSICDL_SEARCH_TIMEOUT", "20")),
     "limit_per_source": int(os.environ.get("MUSICDL_LIMIT_PER_SOURCE", "10")),
     "url_ttl": int(os.environ.get("MUSICDL_URL_TTL", "1800")),
     "cache_max": int(os.environ.get("MUSICDL_CACHE_MAX", "3000")),
     "work_dir": os.environ.get("MUSICDL_WORK_DIR", "/tmp/musicdl_outputs"),
     "search_cache_ttl": int(os.environ.get("MUSICDL_SEARCH_CACHE_TTL", "300")),
     "search_cache_max": int(os.environ.get("MUSICDL_SEARCH_CACHE_MAX", "200")),
-    "breaker_threshold": int(os.environ.get("MUSICDL_BREAKER_THRESHOLD", "4")),
-    "breaker_cooldown": int(os.environ.get("MUSICDL_BREAKER_COOLDOWN", "120")),
+    "breaker_threshold": int(os.environ.get("MUSICDL_BREAKER_THRESHOLD", "6")),
+    # 一次全源超时不应让搜索停摆两分钟：冷却缩短后下一次搜索即可重新探测。
+    "breaker_cooldown": int(os.environ.get("MUSICDL_BREAKER_COOLDOWN", "30")),
     # Network inactivity timeout is separate from the async response deadline.
     "request_timeout": max(0.1, float(os.environ.get("MUSICDL_REQUEST_TIMEOUT", "5"))),
     "neg_cache_ttl": int(os.environ.get("MUSICDL_NEG_TTL", "30")),
     # 自适应熔断/降级
-    "slow_degrade_s": float(os.environ.get("MUSICDL_SLOW_DEGRADE_S", "8")),
-    # 一页 10 首的上游搜索大约要 4 秒，再留出探活。压到 3 秒时搜索函数还没返回，
-    # 进度里一首都没有，界面就是 0 条，并且会把下一次超时继续压在地板上。
-    "adaptive_min_timeout": float(os.environ.get("MUSICDL_ADAPTIVE_MIN_TIMEOUT", "8")),
+    # 成功但偏慢（例如咪咕 6-11 秒）不应被当成故障，否则会误熔断可用源。
+    "slow_degrade_s": float(os.environ.get("MUSICDL_SLOW_DEGRADE_S", "15")),
+    # 一页 10 首的上游搜索 + 探活要留足预算：压到 8 秒时并发启动的 worker
+    # 光 import 和搜索就耗尽预算，界面永远 0 条，并继续把下一次压在地板上。
+    "adaptive_min_timeout": float(os.environ.get("MUSICDL_ADAPTIVE_MIN_TIMEOUT", "15")),
     "search_page_cap": max(1, int(os.environ.get("MUSICDL_SEARCH_PAGE_CAP", "10"))),
     "probe_timeout": max(0.2, float(os.environ.get("MUSICDL_PROBE_TIMEOUT", "2"))),
     # issue #116：同时进行的源搜索数。站点勾选多时不能一起把重进程全拉起来
@@ -209,6 +213,51 @@ def _log_worker_line(source: str, text: str) -> None:
 
 SOURCE_WORKERS = SourceBulkhead(SOURCE_NAMES.values(), on_worker_line=_log_worker_line)
 
+# 新版（官方聚合）引擎独享的 worker 坑位：与旧版逐源池互不影响。
+OFFICIAL_WORKERS = SourceBulkhead(
+    [search_engines.OFFICIAL_WORKER_KEY], on_worker_line=_log_worker_line)
+
+# 引擎经该动态视图在调用期取用本模块状态；测试 monkeypatch 后立即生效。
+_DEPS = search_engines.AppGlobalsProxy(globals())
+LEGACY_ENGINE = search_engines.LegacySearchEngine(_DEPS)
+OFFICIAL_ENGINE = search_engines.OfficialSearchEngine(_DEPS)
+
+
+def _official_search_enabled() -> bool:
+    """实时解析实验开关 FNMUSIC_MUSICDL_OFFICIAL_SEARCH（每次请求读，不缓存）。
+
+    .env 优先（与 _startup_sources 同一语义：容器 restart 继承的环境可能陈旧），
+    进程环境变量只补文件里缺的键。缺键时走老用户判定：已安装且启用 musicdl
+    默认旧版，其余默认新版（env_merge.resolve_musicdl_official_search 是唯一
+    实现，安装脚本与 WebUI 共用，避免默认值漂移）。
+    """
+    env: dict = {}
+    file_ok = False
+    if parse_env_file is not None:
+        env_path = Path(os.environ.get("FNMUSIC_ENV_FILE", "/repo/.env"))
+        try:
+            kv, _ = parse_env_file(env_path)
+            env = dict(kv)
+            # parse_env_file 对缺失文件不抛异常而返回空表：存在性必须单独判定
+            file_ok = env_path.exists()
+        except Exception:
+            env = {}
+    for key in ("FNMUSIC_MUSICDL_OFFICIAL_SEARCH", "FNMUSIC_MUSICDL_ENABLED"):
+        if not str(env.get(key) or "").strip() and os.environ.get(key):
+            env[key] = os.environ[key]
+    if resolve_musicdl_official_search is not None:
+        # .env 不可读但进程环境已启用 musicdl：视为存量部署（老用户）。
+        return resolve_musicdl_official_search(
+            env, env_file_exists=file_ok or "FNMUSIC_MUSICDL_ENABLED" in os.environ)
+    # 仓库结构不可用（独立运行）：按同样的规则本地兜底，缺键默认新版。
+    raw = str(env.get("FNMUSIC_MUSICDL_OFFICIAL_SEARCH") or "").strip().lower()
+    if raw in ("true", "1", "yes", "on"):
+        return True
+    if raw in ("false", "0", "no", "off"):
+        return False
+    musicdl_on = str(env.get("FNMUSIC_MUSICDL_ENABLED") or "").strip().lower() in ("true", "1", "yes", "on")
+    return not (file_ok and musicdl_on)
+
 
 def _source_client(name: str) -> str:
     client = SOURCE_NAMES.get(name.strip().casefold())
@@ -255,6 +304,116 @@ def _note_empty_source_result(source: str, breaker, adaptive) -> None:
     自适应预算——否则一次空搜索会把这个源在冷却期内判成永久故障。
     """
     logger.info("source %s returned no usable results (not counted as failure)", source)
+
+
+# 搜索健康：坑位最近一次结局 → 受控状态。cancelled 不是平台结论，不在其中。
+_SEARCH_ERROR_STATES = {"timeout": "timeout", "startup_timeout": "startup_timeout",
+                        "overall_deadline": "overall_deadline",
+                        "worker_failed": "error", "task_failed": "error"}
+
+
+def _empty_detail(diag: dict) -> str:
+    """空结果卡在哪一步：库没返回、候选被初筛挡掉，还是探活没过。"""
+    if diag.get("sdk_items", 0) == 0:
+        return "library_empty"
+    if diag.get("candidates", 0) == 0:
+        return "filtered"
+    if diag.get("confirmed", 0) == 0:
+        return "probe_failed"
+    return ""
+
+
+def _legacy_source_entry(slot: dict, name: str, breaker_open: bool, now: float) -> dict:
+    """旧版逐站聚合：一个平台一个坑位，统计直接来自坑位。"""
+    finished = float(slot.get("last_finished_at") or 0)
+    error = str(slot.get("last_error") or "")
+    count = slot.get("last_count")
+    has_count = type(count) is int
+    diag = slot.get("last_diag") if isinstance(slot.get("last_diag"), dict) else {}
+    if breaker_open:
+        state = "breaker_open"
+    elif not finished:
+        state = "idle"
+    elif error in _SEARCH_ERROR_STATES:
+        state = _SEARCH_ERROR_STATES[error]
+    elif has_count and count > 0:
+        state = "ok"
+    else:
+        state = "empty"
+    entry = {"state": state, "last_count": count if has_count else 0,
+             "last_duration_ms": slot.get("last_duration_ms"),
+             "last_stage": str(slot.get("last_stage") or ""),
+             "adaptive_timeout_s": round(float(ADAPTIVE.timeout_for(name)), 1),
+             "last_age_s": int(max(0, now - finished)) if finished else None}
+    if state == "empty":
+        entry["detail"] = _empty_detail(diag)
+    return entry
+
+
+def _official_source_entry(slot: dict, name: str, now: float) -> dict:
+    """官方聚合：全部平台共用一个坑位，按平台计数只来自最近一次的阶段诊断。"""
+    finished = float(slot.get("last_finished_at") or 0)
+    error = str(slot.get("last_error") or "")
+    diag = slot.get("last_diag") if isinstance(slot.get("last_diag"), dict) else {}
+    per_source = diag.get("sources") if isinstance(diag.get("sources"), dict) else {}
+    counts = per_source.get(name) if isinstance(per_source.get(name), dict) else {}
+    count = counts.get("confirmed") if type(counts.get("confirmed")) is int else 0
+    if error in _SEARCH_ERROR_STATES:
+        state = _SEARCH_ERROR_STATES[error]
+    elif not finished:
+        state = "idle"
+    elif count > 0:
+        state = "ok"
+    else:
+        state = "empty"
+    entry = {"state": state, "last_count": count,
+             "last_duration_ms": slot.get("last_duration_ms"),
+             "last_stage": str(slot.get("last_stage") or ""), "adaptive_timeout_s": None,
+             "last_age_s": int(max(0, now - finished)) if finished else None}
+    if state == "empty":
+        entry["detail"] = "library_empty" if counts.get("sdk_items", 0) == 0 else "filtered"
+    return entry
+
+
+def _build_search_health(official: bool) -> dict:
+    """按当前引擎汇总每个平台最近一次搜索的结局。"""
+    now = time.time()
+    pool = OFFICIAL_WORKERS if official else SOURCE_WORKERS
+    slots = pool.stats().get("sources") or {}
+    official_slot = slots.get(search_engines.OFFICIAL_WORKER_KEY) or {}
+    open_breakers = set() if official else set(SOURCE_BREAKER.get_open_sources())
+    sources = {}
+    for name in CONF["sources"]:
+        if official:
+            entry = _official_source_entry(official_slot, name, now)
+        else:
+            entry = _legacy_source_entry(slots.get(name) or {}, name, name in open_breakers, now)
+        sources[_source_short(name)] = entry
+    states = [entry["state"] for entry in sources.values()]
+    if all(state == "idle" for state in states):
+        overall = "unknown"
+    elif any(state in ("timeout", "startup_timeout", "overall_deadline", "error", "breaker_open") for state in states):
+        overall = "degraded"
+    elif "ok" not in states:
+        overall = "empty"
+    else:
+        overall = "ok"
+    return {"engine": "official" if official else "legacy", "state": overall, "sources": sources}
+
+
+def _search_health() -> dict:
+    """搜索健康摘要：只陈述各平台最近一次搜索的客观结局，不判定平台永久失效。
+
+    #157 现场：进程 RUNNING 且 /healthz 应答，但搜索始终 0 条，概览却全绿，
+    因为没有任何一层反映「搜索本身跑没跑成」。摘要只是附加信息，失败时按未知
+    处理，不能让 /healthz 失败（代理与管理页把它当作存活检查）。
+    """
+    official = _official_search_enabled()
+    try:
+        return _build_search_health(official)
+    except Exception:  # noqa: BLE001
+        logger.exception("search health summary failed")
+        return {"engine": "official" if official else "legacy", "state": "unknown", "sources": {}}
 
 
 async def _refresh_by_keyword(song_id: str) -> dict | None:
@@ -592,7 +751,10 @@ async def lifespan(app: FastAPI):
         try:
             await SOURCE_WORKERS.aclose()
         finally:
-            await app.state.http.aclose()
+            try:
+                await OFFICIAL_WORKERS.aclose()
+            finally:
+                await app.state.http.aclose()
 
 
 app = FastAPI(title="musicdl-service", lifespan=lifespan)
@@ -603,12 +765,16 @@ async def healthz():
     return {
         "ok": True,
         "sources": CONF["sources"],
+        # 当前搜索实现：official=musicdl 官方聚合（实验开关），legacy=自实现聚合
+        "search_engine": "official" if _official_search_enabled() else "legacy",
         "cache_size": len(_SONG_CACHE),
         "cache_entries": len(SEARCH_CACHE),
         "breaker_open": SOURCE_BREAKER.get_open_sources(),
         "adaptive_timeouts": ADAPTIVE.stats(),
         "workers": SOURCE_WORKERS.stats(),
         "stats": _STATS,
+        # 搜索健康摘要：ok 恒为 True 只表示进程活着，搜不搜得到歌要看这一段（#157）
+        "search": _search_health(),
     }
 
 
@@ -647,174 +813,26 @@ async def search(
     if sources:
         raw_src_list = [_source_client(s) for s in sources.split(",") if s.strip()]
     raw_src_list = list(dict.fromkeys(raw_src_list))
-    sources_key = ",".join(sorted(raw_src_list))
-    cache_key = f"{sources_key}|limit={limit}"
+    # 每次请求实时选引擎：实验开关（FNMUSIC_MUSICDL_OFFICIAL_SEARCH）热生效。
+    engine = OFFICIAL_ENGINE if _official_search_enabled() else LEGACY_ENGINE
+    request = search_engines.SearchRequest(keyword=keyword, sources=raw_src_list, limit=limit)
+    cache_key = engine.cache_key(request)
     _STATS["searches"] += 1
 
     async def _do_search() -> dict:
-        # 1. 过滤熔断中的源
-        active_src_list = [s for s in raw_src_list if not SOURCE_BREAKER.is_open(s)]
-
-        # 2. 查缓存（命中直接返回）
-        cached = SEARCH_CACHE.get(keyword, cache_key)
-        # Search results alone cannot serve playback after song-cache eviction.
-        if cached is not None and all(_cache_get(item["id"]) for item in cached):
-            return {
-                "ok": True,
-                "cached": True,
-                "keyword": keyword,
-                "items": cached,
-                "errors": {},
-            }
-
-        # 全被熔断且无缓存，直接返回空结果（不报错）
-        if not active_src_list:
-            return {
-                "ok": True,
-                "cached": False,
-                "keyword": keyword,
-                "items": [],
-                "errors": {s: "circuit breaker open" for s in raw_src_list},
-            }
-
-        progress_by_source = {}
-
-        def collect(source):
-            progress = progress_by_source.get(source)
-            items = []
-            for item, headers, lyric in progress.finish() if progress else []:
-                _cache_put(item, keyword, headers, lyric)
-                items.append(item)
-            return items
-
-        async def one(source: str):
-            timeout = ADAPTIVE.timeout_for(source)
-            started = time.monotonic()
-            progress = SearchProgress(limit, started + timeout)
-            progress_by_source[source] = progress
-            fetch_size = max(limit * 2, 10)
-            payload = _search_payload(source, keyword, fetch_size, limit, None, timeout)
-
-            def on_entry(entry):
-                # worker 每确认一首即上交：[item, download_headers, lyric]
-                progress.append((entry[0], entry[1], entry[2]))
-
-            try:
-                result = await SOURCE_WORKERS.run(source, payload, timeout=timeout, on_entry=on_entry)
-                progress.partial = bool(result.get("partial"))
-                latency = time.monotonic() - started
-                items = collect(source)
-                if progress.partial:
-                    # 已经交出歌就不要再把超时往下压。压到搜不完一页后，下次还是 0 条。
-                    if not items:
-                        ADAPTIVE.record_failure(source)
-                    return source, items, "partial results (probe deadline reached)"
-                ADAPTIVE.record_success(source, latency)
-                if items:
-                    SOURCE_BREAKER.record_success(source, latency)
-                else:
-                    _note_empty_source_result(source, SOURCE_BREAKER, ADAPTIVE)
-                return source, items, None
-            except SourceBusy as exc:
-                # Admission rejection is not another upstream failure.
-                return source, collect(source), str(exc)
-            except asyncio.TimeoutError:
-                items = collect(source)
-                if not items:
-                    SOURCE_BREAKER.record_failure(source)
-                    ADAPTIVE.record_failure(source)
-                suffix = " (partial results)" if items else ""
-                return source, items, f"timeout after {timeout:.1f}s{suffix}"
-            except asyncio.CancelledError:
-                # The aggregate owner collects this closed snapshot on the
-                # global deadline, never the still-running worker.
-                progress.finish()
-                raise
-            except Exception as e:  # 单源失败不影响其他源
-                _STATS["errors"] += 1
-                SOURCE_BREAKER.record_failure(source)
-                return source, collect(source), f"{type(e).__name__}: {e}"
-
-        results: list = []
-        slots = asyncio.Semaphore(max(1, int(CONF.get("concurrency") or 1)))
-
-        async def limited(source: str):
-            # issue #116：排队时间不计入单源预算——拿到槽位后才开始它自己的超时，
-            # 否则站点一多，后面排队的源必然在起跑线上就超时。
-            async with slots:
-                return await one(source)
-
-        pending = {asyncio.create_task(limited(s), name=s): s for s in active_src_list}
-        overall = max(float(CONF["search_timeout"]), 4.0)
-        deadline = time.monotonic() + overall
-        try:
-            # issue #116：只按整体截止收口，不再「凑够 N 条就砍掉其余源」或「有结果
-            # 后再等固定几秒」——那正是勾选多站点却只剩约 10 首的原因。
-            while pending:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                done, _ = await asyncio.wait(
-                    pending.keys(), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
-                for task in done:
-                    pending.pop(task, None)
-                    try:
-                        results.append(task.result())
-                    except Exception as e:  # noqa: BLE001
-                        _STATS["errors"] += 1
-                        results.append((task.get_name(), [], f"{type(e).__name__}: {e}"))
-        finally:
-            for task in pending:
-                task.cancel()
-            if pending:
-                cleanup = asyncio.gather(*pending, return_exceptions=True)
-                interrupted = False
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        interrupted = True
-                if interrupted:
-                    raise asyncio.CancelledError
-        if pending:
-            # 整体截止时，已确认的歌照常并入；没排到槽位/没跑完的源记 skipped，
-            # 一律不记熔断、不压自适应超时——否则站点选多了会把「还没来得及跑」
-            # 的源逐个打成故障，下次搜索直接空结果（issue #116）。
-            for _task, src in pending.items():
-                items = collect(src)
-                results.append((src, items,
-                                "skipped (deadline)" + (" (partial results)" if items else "")))
-
-        all_items = []
-        seen_ids = set()
-        for _, items, _ in results:
-            for item in items:
-                if item["id"] not in seen_ids:
-                    seen_ids.add(item["id"])
-                    all_items.append(item)
-
-        errors = {src: err for src, _, err in results if err}
-        for s in raw_src_list:
-            if s not in active_src_list:
-                errors.setdefault(s, "circuit breaker open")
-        # Partial/error results must remain retryable, not become a long-lived
-        # apparently complete cache hit with errors silently removed.
-        if not errors:
-            if all_items:
-                SEARCH_CACHE.put(keyword, cache_key, all_items)
-            else:
-                SEARCH_CACHE.put(keyword, cache_key, [], ttl=CONF["neg_cache_ttl"])
-
+        outcome = await engine.search(request)
         return {
             "ok": True,
-            "cached": False,
+            "cached": outcome.cached,
             "keyword": keyword,
-            "items": all_items,
-            "errors": errors,
+            "items": outcome.items,
+            "errors": outcome.errors,
+            "engine": engine.name,
         }
 
     return await SINGLE_FLIGHT.run((keyword, cache_key), _do_search)
+
+
 
 
 @app.get("/info")

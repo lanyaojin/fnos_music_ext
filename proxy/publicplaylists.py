@@ -27,6 +27,10 @@ _FAIL_COOLDOWN_S = 120.0
 _TRACKS_TTL_S = 10 * 60.0
 _TRACKS_LRU_MAX = 8
 _TRACKS_FETCH_TIMEOUT_S = 60.0
+# 榜单封面解析：封面请求最多等待后台解析这么久（超时先回占位图，后台任务继续）；
+# 单次解析请求的超时。解析失败后的冷却沿用 _FAIL_COOLDOWN_S。
+_COVER_RESOLVE_WAIT_S = 4.0
+_COVER_FETCH_TIMEOUT_S = 30.0
 _MAX_TRACKS = 1000
 _MAX_SELECTION = 50
 
@@ -38,13 +42,15 @@ _tracks_fail_until: dict[str, float] = {}
 _tracks_order: list[str] = []
 _tracks_tasks: dict[str, asyncio.Task] = {}
 _cover_urls: dict[str, str] = {}
+_cover_tasks: dict[str, asyncio.Task] = {}
+_cover_fail_until: dict[str, float] = {}
 _prefetch_tasks: set[asyncio.Task] = set()
 
 _DEFAULT_NETEASE = [
-    {"provider": "musicbox", "source": "netease", "kind": "chart", "id": "3778678"},
-    {"provider": "musicbox", "source": "netease", "kind": "chart", "id": "3779629"},
-    {"provider": "musicbox", "source": "netease", "kind": "chart", "id": "19723756"},
-    {"provider": "musicbox", "source": "netease", "kind": "chart", "id": "2884035"},
+    {"provider": "netease", "source": "netease", "kind": "chart", "id": "3778678"},
+    {"provider": "netease", "source": "netease", "kind": "chart", "id": "3779629"},
+    {"provider": "netease", "source": "netease", "kind": "chart", "id": "19723756"},
+    {"provider": "netease", "source": "netease", "kind": "chart", "id": "2884035"},
 ]
 def home_dir() -> str:
     env = (os.environ.get("FNMUSIC_HOME") or "").strip()
@@ -85,7 +91,8 @@ def _load_json(path: str) -> dict | None:
 
 
 def _entry_key(entry: dict) -> str:
-    return "|".join(str(entry.get(k) or "") for k in ("provider", "source", "kind", "id"))
+    prov = "netease" if entry.get("provider") in ("netease", "musicbox") else str(entry.get("provider") or "")
+    return "|".join([prov, str(entry.get("source") or ""), str(entry.get("kind") or ""), str(entry.get("id") or "")])
 
 
 def playlist_guid(entry: dict) -> str:
@@ -147,11 +154,11 @@ def parse_selection(raw: object, conf: dict | None = None, default_provider: str
             "kind": str(row.get("kind") or "playlist").strip(),
             "id": str(row.get("id") or "").strip(),
         }
-        if entry["provider"] not in ("musicbox", "lx"):
+        if entry["provider"] not in ("netease", "musicbox", "lx"):
             continue
         if entry["kind"] not in ("playlist", "chart") or not entry["source"] or not entry["id"]:
             continue
-        key = _entry_key({**entry, "kind": "playlist"}) if entry["provider"] == "musicbox" else _entry_key(entry)
+        key = _entry_key({**entry, "kind": "playlist"}) if entry["provider"] in ("netease", "musicbox") else _entry_key(entry)
         if key in seen:
             continue
         seen.add(key)
@@ -183,20 +190,33 @@ def parse_user_selections(raw: object) -> dict[str, list[dict]]:
 
 
 def user_selections(conf: dict) -> dict[str, list[dict]]:
+    if conf.get("public_playlists_sync_all"):
+        return {"__shared__": shared_selection(conf)}
     mapping = parse_user_selections(conf.get("public_playlists_by_user"))
     if str(conf.get("public_playlists_by_user") or "").strip():
         return mapping
-    legacy = configured_selection(conf)
-    return {"__legacy__": legacy} if legacy else {}
+    return {}
+
+
+def shared_selection(conf: dict) -> list[dict]:
+    raw = str(conf.get("public_playlists_selection") or "").strip()
+    return parse_selection(raw or "[]", conf)
 
 
 def configured_selection(conf: dict, user_guid: str | None = None) -> list[dict]:
     if not conf.get("public_playlists_enabled"):
         return []
-    if user_guid is None:
-        return parse_selection(conf.get("public_playlists_selection"), conf)
-    mapping = parse_user_selections(conf.get("public_playlists_by_user"))
-    return mapping.get(str(user_guid), [])
+    if user_guid is not None:
+        guid = str(user_guid).strip()
+        if not guid or guid == "shared":
+            return []
+        if conf.get("public_playlists_sync_all"):
+            return shared_selection(conf)
+        mapping = parse_user_selections(conf.get("public_playlists_by_user"))
+        return mapping.get(guid, [])
+    if conf.get("public_playlists_sync_all"):
+        return shared_selection(conf)
+    return parse_selection(conf.get("public_playlists_selection"), conf)
 
 
 def all_configured_selections(conf: dict) -> list[dict]:
@@ -235,7 +255,7 @@ def validate_user_selections(raw: object) -> dict[str, list[dict]]:
         if not isinstance(selection, list) or len(selection) > _MAX_SELECTION:
             raise ValueError("每位用户的公共歌单必须是数组且最多选择 50 份")
         for entry in selection:
-            if (not isinstance(entry, dict) or entry.get("provider") not in ("musicbox", "lx")
+            if (not isinstance(entry, dict) or entry.get("provider") not in ("netease", "musicbox", "lx")
                     or entry.get("kind") not in ("playlist", "chart")
                     or not str(entry.get("source") or "").strip()
                     or not str(entry.get("id") or "").strip()):
@@ -244,7 +264,7 @@ def validate_user_selections(raw: object) -> dict[str, list[dict]]:
 
 
 def _selection_runtime_usable(entry: dict, conf: dict) -> bool:
-    if entry["provider"] == "musicbox":
+    if entry["provider"] in ("netease", "musicbox"):
         return bool(conf.get("netease_enabled") or conf.get("netease_playlist_resident"))
     if not conf.get("lx_enabled"):
         return False
@@ -253,10 +273,12 @@ def _selection_runtime_usable(entry: dict, conf: dict) -> bool:
 
 
 def _provider_client(app_state, entry: dict) -> httpx.AsyncClient:
-    if entry["provider"] == "musicbox":
-        client = getattr(app_state, "musicbox_client", None)
+    if entry["provider"] in ("netease", "musicbox"):
+        client = getattr(app_state, "musicbox_client", None) or getattr(app_state, "netease_client", None)
         if client is None:
-            client = httpx.AsyncClient(base_url=os.environ.get("FNMUSIC_MUSICBOX_URL", "http://127.0.0.1:8770"), timeout=20.0)
+            url = os.environ.get("FNMUSIC_NETEASE_URL") or os.environ.get("FNMUSIC_MUSICBOX_URL", "http://127.0.0.1:8770")
+            client = httpx.AsyncClient(base_url=url, timeout=20.0)
+            app_state.netease_client = client
             app_state.musicbox_client = client
         return client
     client = getattr(app_state, "lx_client", None)
@@ -301,6 +323,36 @@ def _card_from_summary(entry: dict, summary: dict) -> dict:
     }
 
 
+def remember_discovery_summary(entry: dict, summary: dict) -> dict | None:
+    """把搜索发现的公开摘要放进内存缓存。只用于展示，不授予访问权。"""
+    if not isinstance(entry, dict) or not isinstance(summary, dict):
+        return None
+    provider = str(entry.get("provider") or "")
+    source = str(entry.get("source") or "").strip()
+    kind = str(entry.get("kind") or "")
+    identifier = str(entry.get("id") or "").strip()
+    name = str(summary.get("name") or "").strip()
+    if provider not in ("netease", "musicbox", "lx") or kind not in ("playlist", "chart"):
+        return None
+    if not source or not identifier or not name:
+        return None
+    try:
+        count = max(0, int(summary.get("track_count") or 0))
+        updated = max(0, int(summary.get("updated_at") or 0))
+    except (TypeError, ValueError):
+        count, updated = 0, 0
+    clean = {
+        "provider": provider,
+        "source": source,
+        "kind": kind,
+        "id": identifier,
+    }
+    payload = {"name": name, "cover_url": str(summary.get("cover_url") or ""), "track_count": count, "updated_at": updated}
+    guid = playlist_guid(clean)
+    _summary_cache[guid] = (payload, time.monotonic() + _SUMMARY_TTL_S)
+    return _card_from_summary(clean, payload)
+
+
 def _summary_disk_path(guid: str) -> str:
     digest = hashlib.sha256(guid.encode()).hexdigest()[:24]
     return os.path.join(cache_dir(), f"summary-{digest}.json")
@@ -332,7 +384,11 @@ async def _fetch_summary(client: httpx.AsyncClient, entry: dict) -> dict:
     payload = response.json()
     if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("data"), dict):
         raise RuntimeError("invalid summary payload")
-    summary = payload["data"]
+    summary = dict(payload["data"])
+    # 上游摘要不带封面时（洛雪榜单列表只有 id/name/bangid）沿用已留存的封面地址，
+    # 避免每次刷新摘要都把解析到的榜单封面冲掉。
+    if not str(summary.get("cover_url") or "") and _cover_urls.get(guid):
+        summary["cover_url"] = _cover_urls[guid]
     _summary_cache[guid] = (summary, time.monotonic() + _SUMMARY_TTL_S)
     _atomic_write_json(_summary_disk_path(guid), {
         "version": 1, "savedAt": int(time.time()), "guid": guid, "summary": summary,
@@ -409,7 +465,96 @@ def cover_url_for(guid: str) -> str:
     return _cover_urls.get(guid, "") if disk else ""
 
 
-def _musicbox_item(row: dict) -> dict:
+def remember_cover_url(guid: str, url: str) -> bool:
+    """留存歌单封面地址，返回地址是否发生变化。
+
+    地址写入内存映射；磁盘上已有该歌单的摘要快照时同步更新其中的 cover_url，
+    重启后不必重新解析。只更新已存在的快照，不为此新写文件。"""
+    url = str(url or "").strip()
+    if not guid or not url:
+        return False
+    changed = _cover_urls.get(guid) != url
+    _cover_urls[guid] = url
+    path = _summary_disk_path(guid)
+    disk = _load_json(path)
+    if disk and isinstance(disk.get("summary"), dict):
+        disk["summary"]["cover_url"] = url
+        _atomic_write_json(path, disk)
+    return changed
+
+
+def is_lx_chart(entry: "dict | None") -> bool:
+    """是否洛雪音源的排行榜条目。只有这类摘要不带封面，需要单独解析。"""
+    return isinstance(entry, dict) and entry.get("provider") == "lx" and entry.get("kind") == "chart"
+
+
+async def _fetch_chart_cover(app_state, guid: str, entry: dict) -> str:
+    """向洛雪适配服务查询榜单封面地址；取到后立即留存（内存 + 已存在的摘要快照）。"""
+    client = _provider_client(app_state, entry)
+    response = await client.get(
+        f"/api/v1/public-playlists/{quote(entry['id'], safe='')}/cover",
+        params={"source": entry["source"], "kind": entry["kind"]},
+        timeout=_COVER_FETCH_TIMEOUT_S,
+    )
+    if response.status_code != 200:
+        logger.info("public chart cover http %s (%s)", response.status_code, guid)
+        return ""
+    payload = response.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    cover = str(data.get("cover_url") or "").strip() if isinstance(data, dict) else ""
+    if cover:
+        remember_cover_url(guid, cover)
+    return cover
+
+
+def _cover_task(app_state, guid: str, entry: dict) -> asyncio.Task:
+    """guid 对应的共享封面解析任务；没有或已结束就新建。必须在事件循环内调用。"""
+    existing = _cover_tasks.get(guid)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def run() -> str:
+        try:
+            cover = await _fetch_chart_cover(app_state, guid, entry)
+        except Exception as exc:
+            logger.info("public chart cover failed (%s): %s", guid, exc)
+            cover = ""
+        if not cover:
+            _cover_fail_until[guid] = time.monotonic() + _FAIL_COOLDOWN_S
+        return cover
+
+    task = asyncio.get_running_loop().create_task(run())
+    _cover_tasks[guid] = task
+    task.add_done_callback(lambda done: _finish_shared(_cover_tasks, guid, done))
+    return task
+
+
+async def resolve_chart_cover(app_state, guid: str, entry: "dict | None", *,
+                              wait_s: float | None = None) -> str:
+    """洛雪榜单的封面地址：等共享的解析任务最多 wait_s 秒，取不到返回空串。
+
+    wait_s 缺省取 _COVER_RESOLVE_WAIT_S；传 0 表示只启动任务、不等待。等待超时后
+    后台任务继续执行并留存结果，下次封面请求直接命中。解析失败进入
+    _FAIL_COOLDOWN_S 冷却，期间不再请求洛雪适配服务。"""
+    cached = _cover_urls.get(guid)
+    if cached:
+        return cached
+    if not is_lx_chart(entry):
+        return ""
+    if time.monotonic() < _cover_fail_until.get(guid, 0.0):
+        return ""
+    if wait_s is None:
+        wait_s = _COVER_RESOLVE_WAIT_S
+    task = _cover_task(app_state, guid, entry)
+    if wait_s <= 0:
+        return ""
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), wait_s)
+    except TimeoutError:
+        return ""
+
+
+def _netease_item(row: dict) -> dict:
     return {
         "id": f"netease:{row.get('song_id') or row.get('id')}",
         "source": "netease",
@@ -421,6 +566,9 @@ def _musicbox_item(row: dict) -> dict:
         "has_sq": row.get("has_sq"),
         "needs_vip": row.get("needs_vip"),
     }
+
+
+_musicbox_item = _netease_item
 
 
 def _tracks_disk_path(guid: str) -> str:
@@ -454,7 +602,7 @@ async def _fetch_tracks(app_state, entry: dict, build_track) -> list:
     for row in payload["data"][:_MAX_TRACKS]:
         if not isinstance(row, dict):
             continue
-        item = _musicbox_item(row) if entry["provider"] == "musicbox" else row
+        item = _netease_item(row) if entry["provider"] in ("netease", "musicbox") else row
         track = build_track(item)
         if isinstance(track, dict) and track.get("guid"):
             tracks.append(track)
@@ -472,7 +620,7 @@ async def _fetch_tracks(app_state, entry: dict, build_track) -> list:
     return [dict(track) for track in tracks]
 
 
-async def load_tracks(app_state, entry: dict, build_track) -> list:
+async def load_tracks(app_state, entry: dict, build_track, *, allow_cooldown: bool = True) -> list:
     guid = playlist_guid(entry)
     hit = _tracks_cache.get(guid)
     if hit and time.monotonic() < hit[1]:
@@ -481,7 +629,8 @@ async def load_tracks(app_state, entry: dict, build_track) -> list:
         disk = _load_disk_tracks(guid)
         if disk is not None:
             return disk
-        raise RuntimeError("public playlist tracks recently failed")
+        if allow_cooldown:
+            raise RuntimeError("public playlist tracks recently failed")
     existing = _tracks_tasks.get(guid)
     if existing is not None and not existing.done():
         return await asyncio.shield(existing)
@@ -515,7 +664,7 @@ def _finish_shared(registry: dict, guid: str, task: asyncio.Task) -> None:
 
 
 async def shutdown() -> None:
-    tasks = set(_summary_tasks.values()) | set(_tracks_tasks.values()) | _prefetch_tasks
+    tasks = set(_summary_tasks.values()) | set(_tracks_tasks.values()) | set(_cover_tasks.values()) | _prefetch_tasks
     tasks = {task for task in tasks if task.get_loop() is asyncio.get_running_loop()}
     for task in tasks:
         task.cancel()
@@ -545,6 +694,8 @@ def schedule_prefetch(app_state, conf: dict, cards: list[dict], build_track,
         guid = playlist_guid(entry)
         hit = _tracks_cache.get(guid)
         if hit and now < hit[1]:
+            continue
+        if now < _tracks_fail_until.get(guid, 0.0):
             continue
         if guid not in pending:
             pending.append(guid)
@@ -579,9 +730,11 @@ def reset_for_test() -> None:
     _tracks_fail_until.clear()
     _tracks_order.clear()
     _cover_urls.clear()
-    for task in (*_summary_tasks.values(), *_tracks_tasks.values(), *_prefetch_tasks):
+    _cover_fail_until.clear()
+    for task in (*_summary_tasks.values(), *_tracks_tasks.values(), *_cover_tasks.values(), *_prefetch_tasks):
         if not task.done():
             task.cancel()
     _summary_tasks.clear()
     _tracks_tasks.clear()
+    _cover_tasks.clear()
     _prefetch_tasks.clear()

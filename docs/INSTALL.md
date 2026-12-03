@@ -71,6 +71,22 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 > 升级请在应用中心内安装新版本 fpk；`install-fpk` 在已安装时不会自动升级。升级脚本会自动备份并恢复用户数据（.env、网易云登录、收藏、播放历史）。
 >
+
+<a id="which-fpk"></a>
+### 我该选择哪一个安装包？
+
+| 安装包 | 说明 |
+| :--- | :--- |
+| `fnmusic-ext-x.y.z.fpk` | 通用安装包，同时适配 ARM64 和 amd64；安装时自动下载依赖，也是自动更新与 moo 商店的默认选择。 |
+| `fnmusic-ext-<版本>-prebuilt-arm64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-arm64.fpk`） | 适配 ARM64 CPU 的预构建安装包；安装时无需下载依赖。 |
+| `fnmusic-ext-<版本>-prebuilt-amd64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-amd64.fpk`） | 适配 amd64 CPU 的预构建安装包；安装时无需下载依赖。 |
+
+预构建包已经内置对应架构的应用镜像和 CPython 3.11/3.12/3.13 宿主机 wheel。宿主机 Python 不在支持范围、CPU 架构不匹配，或清单损坏、校验失败、声明的 wheel 缺失时，安装会明确失败或按包型规则回落，不会静默使用错误的架构文件。通用包没有这些预置文件，下载体积更小，也不绑定 CPU 架构。
+
+环境变量 `FNMUSIC_IMAGE_BUNDLE` 可控制镜像来源：`auto`（默认，有归档走离线、无归档回落现场构建）、`0`（强制现场构建）、`1`（强制离线，归档缺失或校验不符时明确失败，不静默降级）。
+
+预构建包内的应用镜像归档是 xz 压缩的（`fnmusic-sources-image.tar.xz`），安装时需要系统有 `xz` 命令或 Python 的 `lzma` 模块（fnOS 两者都自带）。两者都没有时安装会明确提示：可安装 `xz-utils`，或设置 `FNMUSIC_IMAGE_BUNDLE=0` 改为现场构建。
+
 > 曾用 git clone 脚本方式部署的用户：请先在原部署目录执行 `sudo ./restore.sh` 释放部署登记，再安装 fpk，否则安装会因部署冲突而中止（保护既有部署不被静默接管）。
 
 ### 方式 B：交互向导安装（脚本方式）
@@ -135,12 +151,16 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 - **Python 3.11+**（需包含 `venv`、`ensurepip`、`ssl`、`sqlite3`）：
   解释器探测按「显式配置 `FNMUSIC_PYTHON_BIN` → fnOS 应用中心 `python312`（`/var/apps/python312`）→ 系统 Python」优先级自动选择。已有正常且版本合格的虚拟环境继续复用。
-- **Node.js ≥ 20**（lxserver engines 契约要求）：
+- **Node.js ≥ 22.13.0**（lxserver engines 契约要求）：
   Node 运行时按「显式配置 `FNMUSIC_NODE_BIN` → fnOS 应用中心 `nodejs_v22`（`/var/apps/nodejs_v22`）→ 系统 Node」优先级选择；自动探测仍缺失时尝试 `sudo apt-get` 自动补装，仍不满足时给出应用中心安装指引。
 - **ffmpeg / ffprobe**：
   优先探测显式配置、系统 PATH 与 fnOS 核心媒体组件（`/usr/trim/lib/mediasrv/ffmpeg` 等）。缺失时尝试 `sudo apt-get` 自动补装；若环境仍缺少 ffmpeg，将安全降级运行：原文件播放与取流不受影响，标准音质转码与音频解码校验受限，musicdl 仍执行取流探针但不因缺少 ffmpeg 误判坏流或强转 MP3。
 - **依赖缓存与快速跳过**：
   `.venv-proxy` 与 `.venv-sources` 记录解释器身份与依赖清单指纹，依赖未变且本地校验通过时秒级跳过联网；`./extend.sh` 每次校验依赖完整性，可使用 `FNMUSIC_REFRESH_DEPS=1` 强制重新安装。
+- **fpk 升级不再重装代理依赖（3.0.0 起）**：
+  应用中心安装的代理 venv 存放于应用持久目录（升级整体替换安装目录时不被清除），
+  安装目录内保留同名兼容符号链接，升级后依赖与安装状态原样沿用；git 检出部署
+  仍使用仓库内 `.venv-proxy` 目录，行为不变。
 - **supervisor**：经 pip 装进 `.venv-sources`（无需系统包），所选 Node 及组件路径完整写入原生配置；
 - **lxserver**：从 `container/lxserver-artifact/` 预置包或镜像加速链下载，sha256 校验后落位 `.lxserver/`，与 Docker 镜像同版本同补丁。
 
@@ -188,12 +208,23 @@ ls sources-native/                           # supervisor 套接字与各程序�
 
 # 彻底清理卸载（额外删除 .env、登录态、缓存、收藏、历史）
 ./restore.sh --full
+
+# 显式诊断外网音源搜索可用性（默认不在接管验收关键路径内）
+FNMUSIC_VERIFY_SEARCH=1 ./extend.sh
 ```
+
+> `extend.sh` 的全链路验收只包含本地确定性检查（健康端点、代理接管、鉴权等）；
+> 依赖外网音源服务的真实搜索验收默认跳过、只提示，避免外部服务波动拖慢甚至
+> 卡住安装收尾。需要验证外网搜索时用上面的显式命令单独跑。
 
 **运行期换源/调参**：用飞牛管理员打开桌面「fnMusic 扩展管理」（若已装 WebUI），
 在「音乐源」分区单选切换——写配置与容器内进程切换一步完成，代理侧由热重载
 同步，全程无需命令行。音质偏好、推荐开关、边听边存、储存目录（「储存 → 目录
 设置」：歌曲缓存目录/下载目录，支持飞牛文件选择器选目录或粘贴路径）、LLM 同理。
+
+**下载目录建议使用飞牛本地卷。** rclone/WebDAV 等网络盘可能同步临时文件，
+也可能拒绝删除或重命名。升级不会自动删除旧版本留下的 `.fnmusic-fscheck-*`；
+确认它们确为无用的空探测文件后，可在网络盘恢复正常时手动清理。
 
 ### 单机多副本约束与部署迁移（--adopt）
 
@@ -410,8 +441,10 @@ WebUI 或安装向导的错误分类含义：**下载失败**（URL 不可达/�
 
 ### fpk 安装一直卡在 55% 左右（issue #24）
 
-55% 对应 fpk 安装器执行 `install.sh` 的阶段，本身可能要几分钟，卡住几乎都是
-**网络拉取慢**（国内直连境外源受限）。排查步骤：
+55% 对应 fpk 安装器执行 `install.sh` 的阶段。**3.0.0 起 fpk 内置离线镜像归档，
+安装不再现场构建容器镜像，此问题大幅缓解**；若使用旧版本 fpk 或强制了现场构建
+（`FNMUSIC_IMAGE_BUNDLE=0`），卡住几乎都是**网络拉取慢**（国内直连境外源受限）。
+排查步骤：
 
 1. **看真实进度**：安装日志在 `/var/log/apps/fnmusic-ext-install.log`（卸载也不删）。
    v2.5.0 起拉取镜像/等待服务每 30 秒打一行心跳，能看到"仍在拉取…（已等 Ns）"即代表

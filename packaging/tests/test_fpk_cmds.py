@@ -17,6 +17,7 @@ systemctl/docker/tar/readlink）用 PATH 桩替代，验证各钩子的可观测
 """
 
 import os
+import json
 import shutil
 import socket
 import subprocess
@@ -28,6 +29,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CMD_SRC = REPO_ROOT / "packaging" / "fpk" / "cmd"
 BASH = shutil.which("bash")
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from proxy.env_merge import parse_env_file, render_env
 
 # 沙箱 PATH 需要的真实工具白名单（cmd 脚本内部使用；docker/systemctl/readlink
 # 按测试意图用桩覆盖，tar 在需要验证备份内容时用真 tar、需要故障注入时用桩覆盖）
@@ -114,11 +119,19 @@ esac
 
     # ---- 布局辅助 -------------------------------------------------------
     def make_repo(self, env_text: str | None = None, stub: str = INSTALLER_STUB,
-                  with_restore: bool = False, with_compose: bool = False) -> Path:
+                  with_restore: bool = False, with_compose: bool = False,
+                  with_env_merge: bool = True) -> Path:
         repo = self.appdest / "repo"
         repo.mkdir(parents=True, exist_ok=True)
         (repo / "install.sh").write_text(stub, encoding="utf-8")
         (repo / "install.sh").chmod(0o755)
+        if with_env_merge:
+            proxy_dir = repo / "proxy"
+            proxy_dir.mkdir(exist_ok=True)
+            for rel in ("__init__.py", "env_merge.py"):
+                src = REPO_ROOT / "proxy" / rel
+                if src.is_file():
+                    shutil.copy2(src, proxy_dir / rel)
         if env_text is not None:
             (repo / ".env").write_text(env_text, encoding="utf-8")
         if with_restore:
@@ -138,27 +151,29 @@ esac
     def env(self, **extra: str) -> dict:
         env = {
             "PATH": str(self.bindir),
-            "TRIM_APPDEST": str(self.appdest),
-            "TRIM_PKGVAR": str(self.pkgvar),
-            "TRIM_TEMP_LOGFILE": str(self.tmp / "trim-log.txt"),
-            "STUB_INSTALL_LOG": str(self.install_log),
-            "FNMUSIC_DURABLE_LOG": str(self.durable_log),
-            "FNMUSIC_UNIT_FILE": str(self.tmp / "absent-unit.service"),
-            "FNMUSIC_DEPLOYMENT_FILE": str(self.tmp / "absent-deployment"),
-            "HOME": str(self.tmp),
+            "TRIM_APPDEST": self.appdest.as_posix(),
+            "TRIM_PKGVAR": self.pkgvar.as_posix(),
+            "TRIM_TEMP_LOGFILE": (self.tmp / "trim-log.txt").as_posix(),
+            "STUB_INSTALL_LOG": self.install_log.as_posix(),
+            "FNMUSIC_DURABLE_LOG": self.durable_log.as_posix(),
+            "FNMUSIC_UNIT_FILE": (self.tmp / "absent-unit.service").as_posix(),
+            "FNMUSIC_DEPLOYMENT_FILE": (self.tmp / "absent-deployment").as_posix(),
+            "HOME": self.tmp.as_posix(),
         }
         env.update({k: v for k, v in extra.items() if v is not None})
         return env
 
     def run(self, script: str, *args: str, env: dict | None = None,
             **extra: str) -> subprocess.CompletedProcess:
-        return subprocess.run([str(self.cmd / script), *args],
+        target = str(self.cmd / script)
+        cmd = [BASH, target, *args] if sys.platform == "win32" else [target, *args]
+        return subprocess.run(cmd,
                               env=env or self.env(**extra),
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
     def bash(self, body: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([BASH, "-c", body], env=env or self.env(),
-                              capture_output=True, text=True, timeout=60)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
 
     def install_args(self) -> list[str]:
         if not self.install_log.exists():
@@ -214,6 +229,11 @@ def test_common_saved_source_priority(sb):
         ("FNMUSIC_LX_ENABLED=true\nFNMUSIC_MUSICDL_ENABLED=true\n", "lxmusic"),
         ("FNMUSIC_MUSICDL_ENABLED=false\n", ""),
         ("", ""),
+        # 兼容 WebUI 写入的单双引号、export 前缀与大小写
+        ("FNMUSIC_LX_ENABLED='true'\n", "lxmusic"),
+        ("FNMUSIC_NETEASE_ENABLED=\"true\"\n", "musicbox"),
+        ("export FNMUSIC_MUSICDL_ENABLED='1'\n", "musicdl"),
+        ("FNMUSIC_LX_ENABLED='yes'\n", "lxmusic"),
     ]
     script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
               'printf \'%s\' "$(fnmusic_saved_source)"\n')
@@ -238,6 +258,119 @@ def test_common_saved_lx_url(sb):
     out = sb.bash(script)
     assert out.returncode == 0, out.stderr
     assert out.stdout == "http://new/y.js"
+    # 单双引号去壳与 export 前缀兼容
+    sb.make_repo(env_text="export LX_SOURCE_URL='http://quoted/z.js'\n")
+    out = sb.bash(script)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == "http://quoted/z.js"
+
+
+def test_common_saved_source_quotes_and_formats(sb, tmp_path):
+    """覆盖真实 .env 引号、空白、export、重复键、大小写真值与非真值，且绝不执行命令替换。"""
+    marker = tmp_path / "cmd-subst-ran"
+    cases = [
+        (render_env([("FNMUSIC_NETEASE_ENABLED", "true")], "test"), "musicbox"),
+        (render_env([("FNMUSIC_LX_ENABLED", "true")], "test"), "lxmusic"),
+        (render_env([("FNMUSIC_MUSICDL_ENABLED", "true")], "test"), "musicdl"),
+        ('FNMUSIC_LX_ENABLED="TRUE"\n', "lxmusic"),
+        ("FNMUSIC_NETEASE_ENABLED=true\n", "musicbox"),
+        ("  export  FNMUSIC_LX_ENABLED =  ' Yes '  \n", "lxmusic"),
+        ("FNMUSIC_MUSICDL_ENABLED='1'\n", "musicdl"),
+        ('FNMUSIC_LX_ENABLED="on"\n', "lxmusic"),
+        # 重复键以最后一次赋值为准
+        (
+            "FNMUSIC_LX_ENABLED='true'\n"
+            "FNMUSIC_LX_ENABLED='false'\n"
+            "FNMUSIC_MUSICDL_ENABLED='true'\n",
+            "musicdl",
+        ),
+        # 非真值与恶意文本不得误判为启用或被执行
+        ("FNMUSIC_LX_ENABLED='true-invalid'\n", ""),
+        ("FNMUSIC_LX_ENABLED='false'\nFNMUSIC_NETEASE_ENABLED='0'\nFNMUSIC_MUSICDL_ENABLED='off'\n", ""),
+        ("FNMUSIC_LX_ENABLED='no'\n", ""),
+        ("FNMUSIC_LX_ENABLED=''\n", ""),
+        (f"FNMUSIC_LX_ENABLED='$(touch {marker})'\n", ""),
+    ]
+    script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+              'printf \'%s\' "$(fnmusic_saved_source)"\n')
+    for env_text, expected in cases:
+        sb.make_repo(env_text=env_text)
+        out = sb.bash(script)
+        assert out.returncode == 0, (env_text, out.stderr)
+        assert out.stdout == expected, (env_text, out.stdout)
+        shutil.rmtree(sb.appdest / "repo")
+    assert not marker.exists()
+
+
+def test_common_saved_lx_url_quotes_query_and_safety(sb, tmp_path):
+    """LX_SOURCE_URL 支持单双引号/export/查询参数/空值，且不得执行命令替换。"""
+    marker = tmp_path / "url-subst-ran"
+    special_url = f"https://example.com/lx.js?q=$(touch {marker})&name=a'b#sec"
+    cases = [
+        (render_env([("LX_SOURCE_URL", "https://example.com/lx.js?token=a&v=1#frag")], "test"),
+         "https://example.com/lx.js?token=a&v=1#frag"),
+        ('LX_SOURCE_URL="https://example.com/a.js"\n', "https://example.com/a.js"),
+        ("  export  LX_SOURCE_URL = 'https://example.com/b.js' \n", "https://example.com/b.js"),
+        ("LX_SOURCE_URL='https://old/a.js'\nLX_SOURCE_URL='https://new/b.js'\n", "https://new/b.js"),
+        ("LX_SOURCE_URL=''\n", ""),
+        (render_env([("LX_SOURCE_URL", special_url)], "test"), special_url),
+    ]
+    script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+              'printf \'%s\' "$(fnmusic_saved_lx_url)"\n')
+    for env_text, expected in cases:
+        sb.make_repo(env_text=env_text)
+        out = sb.bash(script)
+        assert out.returncode == 0, (env_text, out.stderr)
+        assert out.stdout == expected, (env_text, out.stdout)
+        shutil.rmtree(sb.appdest / "repo")
+    assert not marker.exists()
+
+
+def test_common_env_value_missing_vs_read_errors(sb):
+    """区分缺失 .env（正常空值）与已存在 .env 读取/解码/解析器异常（非零且不泄露正文）。"""
+    src_script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+                  'fnmusic_saved_source\n')
+    url_script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+                  'fnmusic_saved_lx_url\n')
+
+    # 1) .env 不存在 → 返回 0 且为空
+    repo = sb.make_repo(env_text=None)
+    out = sb.bash(src_script)
+    assert out.returncode == 0 and out.stdout == ""
+    out = sb.bash(url_script)
+    assert out.returncode == 0 and out.stdout == ""
+
+    # 2) 非法 UTF-8 → 必须失败，且不泄露敏感配置内容
+    (repo / ".env").write_bytes(
+        b"FNMUSIC_LX_ENABLED='true'\nFNMUSIC_INTERNAL_TOKEN='secret-do-not-leak'\n\xff\xfe\n"
+    )
+    for cmd_body in (src_script, url_script):
+        out = sb.bash(cmd_body)
+        assert out.returncode != 0
+        assert "secret-do-not-leak" not in out.stdout + out.stderr
+
+    # 3) 缺少 proxy/env_merge.py（即使从 REPO_ROOT 调用也不得误用工作目录模块）
+    shutil.rmtree(repo / "proxy")
+    (repo / ".env").write_text("FNMUSIC_LX_ENABLED='true'\n", encoding="utf-8")
+    out = subprocess.run([BASH, "-c", src_script], env=sb.env(), cwd=REPO_ROOT,
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode != 0
+
+    # 4) .env 为目录 / 不可读 → 必须失败
+    shutil.rmtree(sb.appdest / "repo")
+    repo = sb.make_repo(env_text=None)
+    (repo / ".env").mkdir()
+    out = sb.bash(src_script)
+    assert out.returncode != 0
+    (repo / ".env").rmdir()
+    if os.geteuid() != 0:
+        (repo / ".env").write_text("FNMUSIC_LX_ENABLED='true'\n", encoding="utf-8")
+        (repo / ".env").chmod(0o000)
+        try:
+            out = sb.bash(src_script)
+            assert out.returncode != 0
+        finally:
+            (repo / ".env").chmod(0o600)
 
 
 def test_common_data_items_only_existing(sb, tmp_path):
@@ -332,6 +465,22 @@ def test_install_callback_defaults_invalid_source_to_musicdl(sb):
     assert sb.install_args() == ["--non-interactive --sources musicdl --webui --adopt --extend"]
 
 
+def test_install_callback_auto_source_omits_sources_arg(sb):
+    """向导选择 auto 时不显式传递 --sources，由 install.sh 继承或回退。"""
+    sb.make_repo()
+    result = sb.run("install_callback", wizard_sources="auto", wizard_extend="true")
+    assert result.returncode == 0, result.stderr
+    assert sb.install_args() == ["--non-interactive --webui --adopt --extend"]
+
+
+def test_install_callback_empty_source_defaults_to_auto(sb):
+    """向导未传递 wizard_sources 时缺省为 auto。"""
+    sb.make_repo()
+    result = sb.run("install_callback", wizard_extend="true")
+    assert result.returncode == 0, result.stderr
+    assert sb.install_args() == ["--non-interactive --webui --adopt --extend"]
+
+
 def test_install_callback_lx_without_url_installs_sourceless(sb):
     """向导不再索要洛雪源 URL：无值=无源安装（装后在管理页配置），不得失败。"""
     sb.make_repo()
@@ -413,7 +562,7 @@ exit 7
     assert result.returncode == 1
     popup = (sb.tmp / "trim-log.txt").read_text(encoding="utf-8")
     assert stage in popup
-    assert str(sb.durable_log) in popup
+    assert sb.durable_log.as_posix() in popup.replace("\\", "/")
     assert "original-docker-error" in sb.durable_log.read_text(encoding="utf-8")
 
 
@@ -486,7 +635,7 @@ exit 7
     assert "durable-marker" in durable
     assert "容器健康检查失败" in durable
     trim_log = (sb.tmp / "trim-log.txt").read_text(encoding="utf-8")
-    assert str(sb.durable_log) in trim_log
+    assert sb.durable_log.as_posix() in trim_log.replace("\\", "/")
     assert "容器健康检查失败" in trim_log
     assert str(sb.pkgvar / "fnmusic-app.log") not in trim_log
 
@@ -532,7 +681,8 @@ def test_install_callback_migrates_data_from_old_deployment(sb, tmp_path):
 
 def test_upgrade_init_backup_ignores_caller_cwd_env_bak(sb, tmp_path):
     """调用方 cwd 有 .env.bak* 时，tar 不得按 cwd 展开导致备份失败。"""
-    repo = sb.make_repo(env_text="FNMUSIC_MUSICDL_ENABLED=true\n")
+    original_env = "FNMUSIC_MUSICDL_ENABLED=true\nFNMUSIC_NETEASE_PLAYLIST_USER_GUIDS='[\"user-a\"]'\n"
+    repo = sb.make_repo(env_text=original_env)
     (repo / ".env.bak.20260101000000").write_text("X=0\n", encoding="utf-8")
     sb.add_data(repo)
     state_dirs = ('playlist_tracks', 'recommend_cache', 'nm_playlists_cache',
@@ -577,7 +727,7 @@ def test_upgrade_init_backup_ignores_caller_cwd_env_bak(sb, tmp_path):
         (repo / name).unlink()
     restored = sb.run("upgrade_callback")
     assert restored.returncode == 0, restored.stderr
-    assert (repo / ".env").read_text(encoding="utf-8") == "FNMUSIC_MUSICDL_ENABLED=true\n"
+    assert (repo / ".env").read_text(encoding="utf-8") == original_env
     assert (repo / "sources-data" / "keep.txt").read_text(encoding="utf-8") == "data"
     assert (repo / "play_history" / "u.json").read_text(encoding="utf-8") == "[]"
     for name in state_dirs:
@@ -657,15 +807,15 @@ def _make_backup(sb: Sandbox, repo: Path, env_text: str) -> None:
 
 def test_upgrade_callback_restores_backup_and_reinstalls_lx(sb):
     repo = sb.make_repo(env_text="FNMUSIC_MUSICDL_ENABLED=true\n")  # 旧值，应被备份覆盖
-    _make_backup(sb, repo, "FNMUSIC_LX_ENABLED=true\nLX_SOURCE_URL=http://s/x.js\n")
+    _make_backup(sb, repo, "FNMUSIC_LX_ENABLED='true'\nLX_SOURCE_URL='http://s/x.js'\n")
     sb.add_data(repo)
     result = sb.run("upgrade_callback")
     assert result.returncode == 0, result.stderr
     # 备份里的 .env 已恢复（升级后音源与 URL 都来自备份）；
     # 升级跳过洛雪源可用性校验（--lx-skip-verify）：源服务器临时故障不得卡死升级
-    assert "FNMUSIC_LX_ENABLED=true" in (repo / ".env").read_text(encoding="utf-8")
+    assert "FNMUSIC_LX_ENABLED='true'" in (repo / ".env").read_text(encoding="utf-8")
     assert sb.install_args() == [
-        "--non-interactive --sources lxmusic --webui --extend --adopt --lx-source-url http://s/x.js --lx-skip-verify"]
+        "--non-interactive --webui --extend --adopt --lx-skip-verify"]
     # 成功后备份目录删除
     assert not (sb.pkgvar / "upgrade-backup").exists()
 
@@ -689,7 +839,7 @@ def test_upgrade_callback_lx_without_url_still_upgrades(sb):
     _make_backup(sb, repo, "FNMUSIC_LX_ENABLED=true\n")  # 备份缺 LX_SOURCE_URL
     result = sb.run("upgrade_callback")
     assert result.returncode == 0, result.stderr
-    assert sb.install_args() == ["--non-interactive --sources lxmusic --webui --extend --adopt --lx-skip-verify"]
+    assert sb.install_args() == ["--non-interactive --webui --extend --adopt --lx-skip-verify"]
     # 升级成功后备份清理
     assert not (sb.pkgvar / "upgrade-backup" / "data.tar.gz").exists()
 
@@ -698,7 +848,7 @@ def test_upgrade_callback_without_backup_uses_current_env(sb):
     sb.make_repo(env_text="FNMUSIC_NETEASE_ENABLED=true\n")
     result = sb.run("upgrade_callback")
     assert result.returncode == 0, result.stderr
-    assert sb.install_args() == ["--non-interactive --sources musicbox --webui --extend --adopt"]
+    assert sb.install_args() == ["--non-interactive --webui --extend --adopt"]
 
 
 def test_upgrade_callback_install_failure_keeps_backup(sb):
@@ -719,7 +869,170 @@ def test_upgrade_callback_defaults_to_musicdl_when_env_silent(sb):
     sb.make_repo(env_text="SOME_OTHER_KEY=1\n")
     result = sb.run("upgrade_callback")
     assert result.returncode == 0, result.stderr
-    assert sb.install_args() == ["--non-interactive --sources musicdl --webui --extend --adopt"]
+    assert sb.install_args() == ["--non-interactive --webui --extend --adopt"]
+
+
+@pytest.mark.parametrize("provider", ["lxmusic", "musicbox", "musicdl"])
+def test_upgrade_callback_preserves_provider_from_render_env(sb, provider):
+    """issue #129：真实 render_env 写出的单引号配置升级后必须保留原音源与洛雪 URL。"""
+    repo = sb.make_repo(env_text=render_env([("FNMUSIC_MUSICDL_ENABLED", "true")], "stale"))
+    pairs = [
+        ("FNMUSIC_MUSICDL_ENABLED", "true" if provider == "musicdl" else "false"),
+        ("FNMUSIC_NETEASE_ENABLED", "true" if provider == "musicbox" else "false"),
+        ("FNMUSIC_LX_ENABLED", "true" if provider == "lxmusic" else "false"),
+    ]
+    if provider == "lxmusic":
+        pairs.append(("LX_SOURCE_URL", "https://example.com/lx.js?v=2"))
+    _make_backup(sb, repo, render_env(pairs, "saved"))
+    # 模拟升级替换文件后目标目录初始为空配置
+    (repo / ".env").unlink()
+
+    result = sb.run("upgrade_callback")
+    assert result.returncode == 0, result.stderr
+    expected = "--non-interactive --webui --extend --adopt"
+    if provider == "lxmusic":
+        expected += " --lx-skip-verify"
+    assert sb.install_args() == [expected]
+    assert dict(parse_env_file(repo / ".env")[0]) == dict(pairs)
+    assert not (sb.pkgvar / "upgrade-backup").exists()
+
+
+def test_upgrade_callback_lx_url_single_arg_and_no_shell_exec(sb, tmp_path):
+    """洛雪 URL 保存在 .env 而不透传，不得触发 shell 执行。"""
+    marker = tmp_path / "argv-subst-ran"
+    lx_url = f"https://example.com/lx.js?k=1&x=$(touch {marker})"
+    argv_stub = """#!/bin/bash
+python3 -c 'import json, os, sys; open(os.environ["STUB_INSTALL_LOG"], "a", encoding="utf-8").write(json.dumps(sys.argv[1:]) + "\\n")' "$@"
+"""
+    repo = sb.make_repo(stub=argv_stub)
+    env_text = render_env([
+        ("FNMUSIC_LX_ENABLED", "true"),
+        ("LX_SOURCE_URL", lx_url),
+    ], "saved")
+    _make_backup(sb, repo, env_text)
+    (repo / ".env").unlink()
+
+    result = sb.run("upgrade_callback")
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert [json.loads(line) for line in sb.install_args()] == [[
+        "--non-interactive", "--webui", "--extend", "--adopt", "--lx-skip-verify",
+    ]]
+    assert dict(parse_env_file(repo / ".env")[0])["LX_SOURCE_URL"] == lx_url
+
+
+def test_upgrade_callback_lx_empty_url_skips_url_arg(sb):
+    """FNMUSIC_LX_ENABLED='true' 且 LX_SOURCE_URL='' 时继续升级，不传空 --lx-source-url。"""
+    repo = sb.make_repo()
+    _make_backup(sb, repo, render_env([("FNMUSIC_LX_ENABLED", "true"), ("LX_SOURCE_URL", "")], "saved"))
+    (repo / ".env").unlink()
+
+    result = sb.run("upgrade_callback")
+    assert result.returncode == 0, result.stderr
+    assert sb.install_args() == ["--non-interactive --webui --extend --adopt --lx-skip-verify"]
+
+
+def test_upgrade_callback_aborts_and_keeps_backup_on_env_read_errors(sb):
+    """已存在 .env 读取/解码失败或缺少解析器时必须中止升级、保留备份且不泄露正文。"""
+    repo = sb.make_repo()
+    backup = sb.pkgvar / "upgrade-backup"
+
+    # 1) 非法 UTF-8 .env
+    (repo / ".env").write_bytes(
+        b"FNMUSIC_LX_ENABLED='true'\nFNMUSIC_INTERNAL_TOKEN='secret-token-value'\n\xff\xfe\n"
+    )
+    backup.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["tar", "-czf", str(backup / "data.tar.gz"), "-C", str(repo), ".env"], check=True)
+    (repo / ".env").unlink()
+
+    result = sb.run("upgrade_callback")
+    assert result.returncode == 1
+    assert (backup / "data.tar.gz").is_file()
+    assert sb.install_args() == []
+    popup = (sb.tmp / "trim-log.txt").read_text(encoding="utf-8")
+    assert "读取现有配置失败" in popup
+    assert "secret-token-value" not in result.stderr + popup
+
+    # 2) 缺少解析模块 proxy/env_merge.py（从 REPO_ROOT 启动亦不得误用工作目录模块）
+    shutil.rmtree(backup)
+    _make_backup(sb, repo, render_env([("FNMUSIC_LX_ENABLED", "true")], "saved"))
+    shutil.rmtree(repo / "proxy")
+    result = subprocess.run([str(sb.cmd / "upgrade_callback")], env=sb.env(), cwd=REPO_ROOT,
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 1
+    assert (backup / "data.tar.gz").is_file()
+    assert sb.install_args() == []
+
+    # 3) 不可读 .env（非 root 校验 chmod 000）
+    if os.geteuid() != 0:
+        shutil.rmtree(sb.appdest / "repo")
+        shutil.rmtree(backup)
+        repo = sb.make_repo()
+        sb.add_data(repo)
+        backup.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["tar", "-czf", str(backup / "data.tar.gz"), "-C", str(repo), "sources-data"], check=True)
+        (repo / ".env").write_text(render_env([("FNMUSIC_LX_ENABLED", "true")], "saved"), encoding="utf-8")
+        (repo / ".env").chmod(0o000)
+        try:
+            result = subprocess.run([str(sb.cmd / "upgrade_callback")], env=sb.env(),
+                                    capture_output=True, text=True, timeout=60)
+            assert result.returncode == 1
+            assert (backup / "data.tar.gz").is_file()
+            assert sb.install_args() == []
+        finally:
+            (repo / ".env").chmod(0o600)
+
+
+def test_upgrade_roundtrip_preserves_lx_source_across_consecutive_upgrades(sb):
+    """连续两次完整 upgrade_init → 替换目录 → upgrade_callback，均保留洛雪源、URL 与脚本数据。"""
+    install_stub = """#!/bin/bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${STUB_INSTALL_LOG}"
+python3 - "$@" <<'PY'
+import os, pathlib, sys
+sys.path.insert(0, os.getcwd())
+from proxy.env_merge import parse_env_file, render_env
+assert "--sources" not in sys.argv[1:] and "--lx-source-url" not in sys.argv[1:]
+pairs, _ = parse_env_file(".env")
+pathlib.Path(".env").write_text(render_env(pairs, "stub"), encoding="utf-8")
+PY
+"""
+    repo = sb.make_repo(
+        env_text=render_env([
+            ("FNMUSIC_MUSICDL_ENABLED", "false"),
+            ("FNMUSIC_NETEASE_ENABLED", "true"),
+            ("FNMUSIC_LX_ENABLED", "true"),
+            ("LX_SOURCE_URL", "https://example.com/my-lx.js?v=1"),
+            ("FNMUSIC_INTERNAL_TOKEN", "tok123"),
+        ], "user-choice"),
+        stub=install_stub,
+    )
+    script_file = repo / "sources-data" / "lxmusic" / "uploads" / "custom.js"
+    script_file.parent.mkdir(parents=True)
+    script_file.write_text("// custom lx script", encoding="utf-8")
+    sb.add_systemctl()
+
+    for round_idx in (1, 2):
+        init_res = sb.run("upgrade_init")
+        assert init_res.returncode == 0, (round_idx, init_res.stderr)
+        assert (sb.pkgvar / "upgrade-backup" / "data.tar.gz").is_file()
+
+        # 模拟应用中心升级替换 target/repo：清掉用户数据再重建全新代码负载
+        shutil.rmtree(repo)
+        repo = sb.make_repo(env_text=None, stub=install_stub)
+
+        cb_res = sb.run("upgrade_callback")
+        assert cb_res.returncode == 0, (round_idx, cb_res.stderr)
+        assert not (sb.pkgvar / "upgrade-backup").exists()
+        assert script_file.read_text(encoding="utf-8") == "// custom lx script"
+        saved_env = (repo / ".env").read_text(encoding="utf-8")
+        assert "FNMUSIC_LX_ENABLED='true'" in saved_env
+        assert "FNMUSIC_NETEASE_ENABLED='true'" in saved_env
+        assert "FNMUSIC_MUSICDL_ENABLED='false'" in saved_env
+        assert "LX_SOURCE_URL='https://example.com/my-lx.js?v=1'" in saved_env
+
+    expected_cmd = "--non-interactive --webui --extend --adopt --lx-skip-verify"
+    assert sb.install_args() == [expected_cmd, expected_cmd]
 
 
 # ---------------------------------------------------------- uninstall_init ---

@@ -11,21 +11,40 @@ log() { echo "[entrypoint] $*"; }
 
 export_source_env
 
+# lxserver 的管理密码经上游原生的 ADMIN_PASSWORD 环境变量传入：上游在读完
+# 配置文件之后才应用它，优先级最高，日志里也只打印 [configured]。容器与原生
+# 的 lxserver 进程都由本入口拉起的 supervisord 启动，继承这里的环境。仅靠
+# config.js 不可靠：上游保存设置时会按自己的键回写整份文件。
+# 管理密码以 .env 的 LXSERVER_ADMIN_PASSWORD 为准（默认 123456），与
+# healthcheck、lxmusic 服务三处共用；在管理页改的密码重启后会被这里覆盖。
+LXSERVER_ADMIN_PASSWORD="$(lxserver_admin_password)"
+ADMIN_PASSWORD="${LXSERVER_ADMIN_PASSWORD}"
+export LXSERVER_ADMIN_PASSWORD ADMIN_PASSWORD
+
 # 确保 lxserver 数据目录与初始配置就绪
 init_lxserver_config() {
     _lx_data="${DATA_PATH:-/data/lxserver}"
+    _lx_meta="${LXSERVER_META_DATA_DIR:-${_lx_data}-meta}"
     mkdir -p "${_lx_data}/backups" "${_lx_data}/users/source/_open"
+    # 共享 lxserver 只跑搜索/歌词等元数据接口，不加载用户源目录；独立
+    # DATA_PATH 仍保留空 users/source/_open，兼容上游启动时自检。
+    mkdir -p "${_lx_meta}/backups" "${_lx_meta}/users/source/_open"
     _cfg_file="${_lx_data}/config.js"
+    # 只在文件不存在、或仍是 v2.1 嵌套写法（frontend: { password }）时生成；
+    # 点键格式的既有文件一律不动：用户可能在管理页改过设置，上游保存设置时
+    # 也会把整份配置回写到这个文件。
     if [ ! -f "${_cfg_file}" ] || (grep -q "frontend:" "${_cfg_file}" 2>/dev/null && ! grep -q "frontend.password" "${_cfg_file}" 2>/dev/null); then
-        # 默认密码从环境变量获取，或缺省为 123456
-        _admin_pw="${LXSERVER_ADMIN_PASSWORD:-123456}"
+        # admin.password 是 lxserver v2.2 起的键名（v2.1 为 frontend.password，
+        # 写错键名上游会静默回落到默认密码）。管理密码实际由上面的
+        # ADMIN_PASSWORD 生效，这里写同一值只为让初始文件自洽。
+        _admin_pw="${ADMIN_PASSWORD}"
         _escaped_pw="$(printf '%s' "${_admin_pw}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
         cat <<EOF > "${_cfg_file}"
 module.exports = {
   serverName: "fnmusic-lxserver",
   bindIP: "127.0.0.1",
   port: 8005,
-  "frontend.password": "${_escaped_pw}",
+  "admin.password": "${_escaped_pw}",
   "player.enableAuth": false,
   "subsonic.enable": false,
   "webdav.enable": false,
@@ -118,7 +137,7 @@ wait_ready() {
 if [ "$(env_flag FNMUSIC_MUSICDL_ENABLED)" = "true" ]; then
     start_prog musicdl
 elif [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" = "true" ]; then
-    start_prog musicbox
+    start_prog netease
 elif [ "$(env_flag FNMUSIC_LX_ENABLED)" = "true" ]; then
     start_prog lxserver
     start_prog lxmusic
@@ -132,8 +151,9 @@ fi
 # 账号歌单（盘上有 cookie，登录启发）或网易公共歌单选择时，拉起 musicbox。
 # 权威校验由 webui 开机对账完成。原生形态 entrypoint 无 XDG 环境变量，可能
 # 找不到 cookie 而跳过——由 webui 开机对账兜底拉起。
-musicbox_cookie_present() {
-    for _f in "${XDG_DATA_HOME:-/nonexistent}/netease-musicbox/cookie.txt" \
+netease_cookie_present() {
+    for _f in "${XDG_DATA_HOME:-/nonexistent}/netease/session.json" \
+              "${XDG_DATA_HOME:-/nonexistent}/netease-musicbox/cookie.txt" \
               "${HOME:-/root}/.netease-musicbox/cookie.txt" \
               "${XDG_CONFIG_HOME:-/nonexistent}/netease-musicbox/cookie.txt"; do
         if [ -s "$_f" ]; then
@@ -143,7 +163,7 @@ musicbox_cookie_present() {
     return 1
 }
 
-public_musicbox_selected() {
+public_netease_selected() {
     [ "$(env_flag FNMUSIC_PUBLIC_PLAYLISTS_ENABLED)" = "true" ] || return 1
     python3 -c 'import json, os, sys
 sys.path[:0] = [sys.argv[2], "/srv"]
@@ -153,13 +173,18 @@ try:
     if os.path.isfile(sys.argv[1]):
         values.update(dict(parse_env_file(sys.argv[1], strict=True)[0]))
     raw = values.get("FNMUSIC_PUBLIC_PLAYLISTS_SELECTION", "")
+    sync_all = str(values.get("FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL", "")).strip().lower() in ("true", "1", "yes")
     per_user = values.get("FNMUSIC_PUBLIC_PLAYLISTS_BY_USER", "").strip()
-    if per_user:
+    if sync_all:
+        rows = json.loads(raw) if raw.strip() else []
+    elif per_user:
         mapping = json.loads(per_user)
         rows = [item for selection in mapping.values() if isinstance(selection, list) for item in selection] if isinstance(mapping, dict) else []
+    elif "FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL" in values:
+        rows = []
     else:
-        rows = json.loads(raw) if raw.strip() else [{"provider": "musicbox", "id": "3778678"}]
-    needed = isinstance(rows, list) and any(isinstance(x, dict) and x.get("provider") == "musicbox" and x.get("id") for x in rows)
+        rows = json.loads(raw) if raw.strip() else [{"provider": "netease", "id": "3778678"}]
+    needed = isinstance(rows, list) and any(isinstance(x, dict) and x.get("provider") in ("netease", "musicbox") and x.get("id") for x in rows)
 except (ValueError, TypeError, OSError):
     needed = False
 sys.exit(0 if needed else 1)' "$ENV_FILE" "$(dirname "$0")/.."
@@ -167,9 +192,9 @@ sys.exit(0 if needed else 1)' "$ENV_FILE" "$(dirname "$0")/.."
 
 if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \
    && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \
-   && { public_musicbox_selected \
-        || { [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ] && musicbox_cookie_present; }; }; then
-    start_prog musicbox
+   && { public_netease_selected \
+        || { [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ] && netease_cookie_present; }; }; then
+    start_prog netease
 fi
 
 # WebUI 默认随容器启动（--no-webui 安装会写 FNMUSIC_WEBUI_ENABLED=false）

@@ -23,7 +23,24 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE = ROOT / "musicdl-service"
-MODULES = ("app.py", "hardening.py", "search_core.py", "worker.py")
+MODULES = ("app.py", "hardening.py", "search_core.py", "search_engines.py", "worker.py")
+
+
+def _sibling_runtime_modules(*entrypoints: str) -> set[str]:
+    """app/worker 顶层导入的同目录 .py，必须出现在镜像 COPY 里。"""
+    required = set(entrypoints)
+    for entry in entrypoints:
+        tree = ast.parse((SERVICE / entry).read_text(encoding="utf-8"))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names.add(node.module.split(".", 1)[0])
+        for name in names:
+            if (SERVICE / f"{name}.py").is_file():
+                required.add(f"{name}.py")
+    return required
 
 
 def load_hardening():
@@ -47,12 +64,13 @@ def test_container_explicit_copy_contains_complete_worker_runtime(tmp_path):
                 assert source.startswith("musicdl-service/")
                 shutil.copyfile(ROOT / source, tmp_path / Path(source).name)
                 copied.add(Path(source).name)
+    assert _sibling_runtime_modules("app.py", "worker.py") <= set(MODULES)
     assert set(MODULES) <= copied
     for name in MODULES:
         compile((tmp_path / name).read_text(), name, "exec")
     ignore = (ROOT / ".dockerignore").read_text().splitlines()
     assert "!musicdl-service/" in ignore
-    assert not any(line in ignore for line in ("**/worker.py", "**/search_core.py"))
+    assert not any(line in ignore for line in ("**/worker.py", "**/search_core.py", "**/search_engines.py"))
     # The shared file logger must also be available in the image.
     assert any("proxy/fnlog.py" in line and line.startswith("COPY ")
                for line in dockerfile.splitlines())
@@ -94,8 +112,14 @@ def test_worker_spawn_uses_current_interpreter_and_sibling_script(monkeypatch):
 
 
 def test_worker_protocol_runs_from_distributed_files_without_network(tmp_path):
-    """Run the real worker with a fake provider core, including noisy fd output."""
-    shutil.copyfile(SERVICE / "worker.py", tmp_path / "worker.py")
+    """Run the real worker with a fake provider core, including noisy fd output.
+
+    worker 与它顶层导入的同目录模块必须一起复制：分发镜像里 hardening.py
+    与 worker.py 同目录，缺了它 worker 连启动握手都到不了（#157 起 worker
+    用 hardening.sanitize_diag 收敛诊断）。
+    """
+    for name in ("worker.py", "hardening.py"):
+        shutil.copyfile(SERVICE / name, tmp_path / name)
     (tmp_path / "search_core.py").write_text(textwrap.dedent('''\
         import os
         print("fake library import chatter", flush=True)
@@ -119,8 +143,13 @@ def test_worker_protocol_runs_from_distributed_files_without_network(tmp_path):
     assert result.returncode == 0, result.stderr
     import json
     messages = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [message["type"] for message in messages] == ["ready", "error", "entry", "result"]
-    assert messages[-1] == {"type": "result", "count": 1, "partial": False}
+    # #157 起 worker 进入阶段时会多发一条 stage 消息：这里喂了两个任务（一个失败、
+    # 一个空），所以每个任务各有一条 stage；result 仍携带 count/partial，诊断为空对象。
+    assert [message["type"] for message in messages] == [
+        "ready", "stage", "error", "stage", "entry", "result"]
+    assert messages[1] == {"type": "stage", "stage": "search"}
+    assert messages[3] == {"type": "stage", "stage": "search"}
+    assert messages[-1] == {"type": "result", "count": 1, "partial": False, "diag": {}}
     assert "fake library import chatter" in result.stderr
     assert "fake native library chatter" in result.stderr
     assert "synthetic-private-detail" not in result.stdout
@@ -164,6 +193,8 @@ def test_musicdl_unified_logger_rotates_and_webui_archive_includes_it(tmp_path):
         root, isolated = map(Path, sys.argv[1:])
         sys.path.insert(0, str(root))
         sys.path.insert(0, str(root / "musicdl-service"))
+        # webui app 以自身目录为工作目录运行，config_jobs 等同目录模块可导入
+        sys.path.insert(0, str(root / "webui-service"))
         fake = types.ModuleType("musicdl")
         fake.musicdl = types.SimpleNamespace(SUPPORTED_MUSIC_SOURCES=["KuwoMusicClient", "MiguMusicClient"])
         sys.modules["musicdl"] = fake

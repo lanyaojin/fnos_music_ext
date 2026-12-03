@@ -356,6 +356,8 @@ def map_lxserver_song(song: dict, fallback_source: str = "") -> dict:
         # 兼容旧搜索器字段
         "songmid": str(song.get("songmid") or identifier),
         "album_id": str(song.get("albumId") or ""),
+        "artists": song.get("artists") if isinstance(song.get("artists"), list) else [],
+        "artist_id": str(song.get("artistId") or song.get("singerId") or ""),
     }
 
     # 针对酷狗保留 hash 映射
@@ -377,6 +379,60 @@ def map_lxserver_song(song: dict, fallback_source: str = "") -> dict:
         item["copyrightId"] = str(song.get("copyrightId") or identifier)
 
     return item
+
+
+def _catalog_artist_count(*values: Any) -> int | None:
+    for value in values:
+        if type(value) is int and value >= 0:
+            return value
+        if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 10:
+            return int(value)
+    return None
+
+
+def normalize_catalog_artist(row: dict, source: str) -> dict | None:
+    """lxserver 歌手搜索/详情行 → 统一歌手对象。"""
+    src = normalize_source(source or row.get("source"))
+    if src not in ("tx", "wy"):
+        return None
+    artist_id = str(row.get("id") or row.get("mid") or "").strip()
+    name = str(row.get("name") or "").strip()
+    if not artist_id or not name:
+        return None
+    alias = row.get("alias") if isinstance(row.get("alias"), list) else []
+    return {
+        "source": "lx",
+        "lx_source": src,
+        "id": artist_id,
+        "name": name,
+        "pic_url": str(row.get("picUrl") or row.get("avatar") or ""),
+        "alias": [str(value) for value in alias if value],
+        "album_count": _catalog_artist_count(row.get("albumSize"), row.get("albumCount")),
+        "track_count": _catalog_artist_count(row.get("musicSize"), row.get("trackCount")),
+    }
+
+
+def normalize_catalog_album(row: dict, source: str) -> dict | None:
+    """lxserver 专辑搜索/歌手专辑行 → 统一专辑对象。"""
+    src = normalize_source(source or row.get("source"))
+    if src not in ("tx", "wy"):
+        return None
+    album_id = str(row.get("id") or row.get("mid") or "").strip()
+    name = str(row.get("name") or "").strip()
+    if not album_id or not name:
+        return None
+    artist = str(row.get("artistName") or row.get("singer") or "").strip()
+    return {
+        "source": "lx",
+        "lx_source": src,
+        "id": album_id,
+        "name": name,
+        "pic_url": str(row.get("picUrl") or row.get("img") or ""),
+        "artist": artist,
+        "artist_id": str(row.get("artistId") or ""),
+        "track_count": int(row.get("size") or row.get("total") or 0),
+        "publish_time": row.get("publishTime") or "",
+    }
 
 
 class LxServerClient:
@@ -624,6 +680,11 @@ class LxServerClient:
             logger.warning("lxserver search error %s for %s (%s)", resp.status_code, keyword, src)
             return []
         data = resp.json()
+        if isinstance(data, dict):
+            # lxserver v2.2.0 起搜索响应是分页对象 {list, total, allPage, ...}；
+            # 直接按数组断言会把真实结果静默丢成空列表（2026-11-16 NAS 实机
+            # 3.0.0-1 验证发现）。旧版本/兼容实现直接返回数组，两种形态都接受。
+            data = data.get("list") or []
         if not isinstance(data, list):
             return []
 
@@ -639,6 +700,114 @@ class LxServerClient:
             if len(results) >= limit:
                 break
         return results
+
+    # --------------------------------------------------------- 歌手/专辑目录 --
+    async def search_catalog(
+        self,
+        keyword: str,
+        kind: str,
+        source: str,
+        page: int = 1,
+        limit: int = 20,
+    ) -> dict:
+        """lxserver 原生歌手/专辑搜索（仅 tx/wy 实现）。"""
+        src = normalize_source(source)
+        search_type = {"artist": "singer", "album": "album"}.get(kind)
+        if src not in ("tx", "wy") or not search_type:
+            raise ValueError("unsupported catalog source or type")
+        params = {
+            "name": keyword,
+            "source": src,
+            "type": search_type,
+            "page": max(1, int(page or 1)),
+            "limit": max(1, int(limit or 20)),
+        }
+        client = await self.get_client()
+        resp = await client.get("/api/music/search", params=params, timeout=self.timeout)
+        if resp.status_code in _LXSERVER_UNAVAILABLE_STATUSES:
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"lxserver catalog search error {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+            raise RuntimeError("lxserver catalog search returned invalid payload")
+        return data
+
+    async def get_artist_detail(self, source: str, artist_id: str) -> dict:
+        src = normalize_source(source)
+        if src not in ("tx", "wy") or not artist_id:
+            raise ValueError("unsupported catalog source or artist id")
+        client = await self.get_client()
+        resp = await client.get(
+            "/api/music/artistDetail",
+            params={"source": src, "id": artist_id},
+            timeout=self.timeout,
+        )
+        if resp.status_code in _LXSERVER_UNAVAILABLE_STATUSES:
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"lxserver artist detail error {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, dict) or not data.get("id"):
+            raise RuntimeError("lxserver artist detail returned invalid payload")
+        return data
+
+    async def get_artist_songs(self, source: str, artist_id: str, order: str = "hot") -> list[dict]:
+        src = normalize_source(source)
+        if src not in ("tx", "wy") or not artist_id:
+            raise ValueError("unsupported catalog source or artist id")
+        client = await self.get_client()
+        resp = await client.get(
+            "/api/music/artistSongs",
+            params={"source": src, "id": artist_id, "order": order or "hot"},
+            timeout=max(self.timeout, 25.0),
+        )
+        if resp.status_code in _LXSERVER_UNAVAILABLE_STATUSES:
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"lxserver artist songs error {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, list):
+            raise RuntimeError("lxserver artist songs returned invalid payload")
+        return data
+
+    async def get_artist_albums(self, source: str, artist_id: str, page: int = 1) -> dict:
+        src = normalize_source(source)
+        if src not in ("tx", "wy") or not artist_id:
+            raise ValueError("unsupported catalog source or artist id")
+        client = await self.get_client()
+        resp = await client.get(
+            "/api/music/artistAlbums",
+            params={"source": src, "id": artist_id, "page": max(1, int(page or 1))},
+            timeout=self.timeout,
+        )
+        if resp.status_code in _LXSERVER_UNAVAILABLE_STATUSES:
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"lxserver artist albums error {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+            raise RuntimeError("lxserver artist albums returned invalid payload")
+        return data
+
+    async def get_album_songs(self, source: str, album_id: str) -> dict:
+        src = normalize_source(source)
+        if src not in ("tx", "wy") or not album_id:
+            raise ValueError("unsupported catalog source or album id")
+        client = await self.get_client()
+        resp = await client.get(
+            "/api/music/albumSongs",
+            params={"source": src, "id": album_id},
+            timeout=max(self.timeout, 25.0),
+        )
+        if resp.status_code in _LXSERVER_UNAVAILABLE_STATUSES:
+            resp.raise_for_status()
+        if resp.status_code != 200:
+            raise RuntimeError(f"lxserver album songs error {resp.status_code}")
+        data = resp.json()
+        if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+            raise RuntimeError("lxserver album songs returned invalid payload")
+        return data
 
     # ------------------------------------------------------------- 播放链接解析 --
     @log_lxserver_transport_errors("resolve")
@@ -771,10 +940,13 @@ class LxServerClient:
             raise RuntimeError("lxserver song lists returned invalid payload")
         return data
 
-    async def get_song_list_search(self, source: str, text: str, page: int = 1) -> dict:
+    async def get_song_list_search(
+        self, source: str, text: str, page: int = 1, *, timeout: float | None = None,
+    ) -> dict:
         """歌单关键词搜索（lxserver 原生 /api/music/songList/search，v2.1.2 起自带）。
 
         上游 SDK 固定页大小（默认 20），不透传 limit；返回 {list, limit, total, source}。
+        timeout 同时限制排队等锁和上游请求，避免慢源占住锁后拖过调用方预算。
         """
         src = normalize_source(source)
         keyword = str(text or "").strip()
@@ -783,9 +955,22 @@ class LxServerClient:
         if not keyword:
             raise ValueError("empty search keyword")
         params = {"source": src, "text": keyword, "page": max(1, int(page or 1))}
-        async with self.song_list_lock(src):
-            client = await self.get_client()
-            resp = await client.get("/api/music/songList/search", params=params, timeout=self.timeout)
+
+        if timeout is None:
+            async with self.song_list_lock(src):
+                client = await self.get_client()
+                resp = await client.get("/api/music/songList/search", params=params, timeout=self.timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            async with asyncio.timeout(timeout):
+                async with self.song_list_lock(src):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("song list search budget exhausted")
+                    client = await self.get_client()
+                    resp = await client.get(
+                        "/api/music/songList/search", params=params, timeout=remaining,
+                    )
         if resp.status_code != 200:
             raise RuntimeError(f"lxserver song list search error {resp.status_code}: {resp.text[:160]}")
         data = resp.json()
@@ -914,11 +1099,14 @@ class LxServerClient:
     @serialize_source_operation
     @log_lxserver_transport_errors("upload", timeout_attr="management_timeout")
     async def upload_custom_source(self, filename: str, script_content: str,
-                                   *, allow_unsafe_vm: bool = False) -> dict:
+                                   *, allow_unsafe_vm: bool = False,
+                                   replace_existing: bool = False) -> dict:
         """上传自定义源脚本文本。lxserver 端点期望 JSON {filename, content}，成功返回 {success,id,metadata,...}。
 
         与 import 同契约：默认显式 allowUnsafeVM=false，只在调用方明确要求时
         才允许；需要不安全 VM 的脚本抛 ``UnsafeVmRequired``，不做自动重放。
+        ``replace_existing`` 仅为与 ManagedLxServerClient 的签名一致：lxserver
+        HTTP 上传没有“同名更新”能力，同 ID 仍报“已存在”，由上层回退复用已有源。
         """
         resp = await self._post_source_initialization(
             "/api/custom-source/upload",

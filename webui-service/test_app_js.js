@@ -159,7 +159,24 @@ function reset() {
   global.helpTemplates = [];
   localStore.clear();
   try {
-    vm.runInThisContext("if (typeof abortActivePublicDetailRequests !== 'undefined') { publicSelectionDetailSeq++; abortActivePublicDetailRequests(); publicProcessSnapshot = null; }");
+    vm.runInThisContext(`if (typeof abortActivePublicDetailRequests !== 'undefined') {
+      publicSelectionDetailSeq++;
+      abortActivePublicDetailRequests();
+      publicSelection = [];
+      publicSelectionMap = {};
+      publicUserChanges.clear();
+      publicUserGuid = "";
+      publicUsers = [];
+      publicUsersReady = false;
+      publicSyncAll = false;
+      publicSharedSelection = [];
+      publicSharedChanged = false;
+      publicDetailRunTarget = "";
+      publicProcessSnapshot = null;
+      publicReorderSession = null;
+      publicReorderSuppressClick = false;
+      $("#public-playlists-enabled").checked = true;
+    }`);
   } catch (_) {}
 }
 
@@ -431,6 +448,106 @@ test("lxUploadScript→lxAfterUpload：上传成功后 file:// URL 填入输入�
   assert.strictEqual(els.get("#lx-upload-note").textContent, "已上传：上传源");
   // 添加进列表后才标脏（桩元素常驻以保留加载期监听器绑定，改查 save-bar 的 show 类）
   assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+});
+
+test("lxAfterUpload：同名源被就地更新且已在列表并启用 → 提示已生效、刷新运行状态、不标脏（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  // 已保存过的列表项带稳定 id（否则状态轮询会补 id 并标脏，与本次改动无关）
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: true }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t", current_provider: "none", processes: {}, services: {},
+    lx_source: { state: "ready", sources: [{ id: "音源.js", name: "音源", version: "1.1.0", status: "success", url }] },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  assert.strictEqual(els.get("#lx-url").value, url);
+  assert.strictEqual(els.get("#lx-upload-note").textContent, "已替换同名源：音源（v1.0.0 → v1.1.0），新版本已生效");
+  // 立即刷新运行快照，概览里的版本号才会跟着变
+  assert.ok(fetchCalls.some((c) => c.path === "/app/fnmusic-ext/api/status"), "应立即刷新运行状态");
+  assert.strictEqual(vm.runInThisContext("lxRuntimeSnapshot.sources[0].version"), "1.1.0");
+  // URL 与启用态都没变，配置不需要保存
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
+  vm.runInThisContext("lxSourceList = []; lxRuntimeSnapshot = null;");
+});
+
+test("lxAfterUpload：同名源被就地更新但不在列表 → 提示先添加再保存启用，不标脏", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext("lxSourceList = []; lxSourceListDirty = false;");
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "2.0.0" }, replaced: true, previous_version: "" },
+  });
+  const r = await global.lxUploadScript("音源.js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  assert.strictEqual(els.get("#lx-url").value, url);
+  assert.strictEqual(els.get("#lx-upload-note").textContent, "已替换同名源：音源（旧版本 → v2.0.0），请点「添加」加入列表后保存启用");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceList.length"), 0);
+});
+
+test("lxAfterUpload：同名源被就地更新、列表里勾了激活但后台未启用 → 提示保存后启用，不误报已生效（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  // 面板里刚点开「激活」还没保存：后台该源仍是停用状态，替换后不会自动运行
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: true }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: false },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.startsWith("已替换同名源：音源（v1.0.0 → v1.1.0），点「保存」后启用新版本"), note);
+  assert.ok(!note.includes("已生效"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  vm.runInThisContext("lxSourceList = [];");
+});
+
+test("lxAfterUpload：同名源被就地更新、列表里未激活但后台仍在运行 → 提示保存会停用（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: false }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.includes("新版本已在后台生效"), note);
+  assert.ok(note.includes("点「激活」再保存"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  vm.runInThisContext("lxSourceList = [];");
+});
+
+test("lxAfterUpload：同名源被就地更新且后台在运行、但已从面板列表移除 → 提示重新添加否则保存会停用（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext("lxSourceList = []; lxSourceListDirty = false;");
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.includes("不在当前列表里"), note);
+  assert.ok(note.includes("点「添加」重新加入"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
 });
 
 test("洛雪源列表：旧数据（无 active 标记）按 LX_SOURCE_URL 推导激活态", async () => {
@@ -1420,6 +1537,91 @@ test("switchPage('about') 顺带触发检查更新", async () => {
   await new Promise((r) => realSetTimeout(r, 0));
   assert.ok(fetchCalls.some((c) => c.path === "/app/fnmusic-ext/api/update-check"));
   assert.strictEqual(els.get("#nav-dot-desktop").hidden, false);
+});
+
+test("openUpdateModal：解析快照成功展示确认询问与下载安装按钮", async () => {
+  enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+  enqueue("/app/fnmusic-ext/api/self-update/target", {
+    ok: true,
+    target: {
+      target_id: "snap-1",
+      tag: "v2.9.0",
+      formal_base: "2.9.0",
+      install_version: "2.9.0-0",
+      architecture: "amd64",
+      asset_name: "fnmusic-ext-2.9.0-0.x86_64.fpk",
+      source: "gitee",
+    },
+  });
+  await global.checkUpdate();
+  global.openUpdateModal();
+  await new Promise((r) => realSetTimeout(r, 0));
+  assert.strictEqual(els.get("#update-modal-prompt").hidden, false);
+  assert.ok(els.get("#update-modal-prompt").textContent.includes("是否下载并安装 v2.9.0（安装版本 2.9.0-0）？"));
+  assert.strictEqual(els.get("#update-install-btn").hidden, false);
+  assert.strictEqual(els.get("#update-upgrade-btn").hidden, true);
+});
+
+test("startSelfUpdate：点击下载安装提交 POST 并启动进度轮询", async () => {
+  global.window.SELF_UPDATE_POLL_INTERVAL = 10;
+  enqueue("/app/fnmusic-ext/api/self-update", {
+    ok: true,
+    job: {
+      id: "job-1",
+      status: "running",
+      phase: "downloading",
+      source: "gitee",
+      downloaded_bytes: 5242880,
+      total_bytes: 10485760,
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/self-update/jobs/job-1", {
+    ok: true,
+    job: {
+      id: "job-1",
+      status: "running",
+      phase: "downloading",
+      source: "gitee",
+      downloaded_bytes: 5242880,
+      total_bytes: 10485760,
+    },
+  });
+  await els.get("#update-install-btn").dispatch("click");
+  await new Promise((r) => realSetTimeout(r, 20));
+  assert.strictEqual(els.get("#update-modal-progress").hidden, false);
+  assert.ok(els.get("#update-progress-phase").textContent.includes("Gitee"));
+  assert.strictEqual(els.get("#update-progress-bar").style.width, "50%");
+});
+
+test("pollSelfUpdate：双源下载失败展示指定文案与 GitHub 链接", async () => {
+  global.window.SELF_UPDATE_POLL_INTERVAL = 10;
+  enqueue("/app/fnmusic-ext/api/self-update/jobs/job-1", {
+    ok: true,
+    job: {
+      id: "job-1",
+      status: "failed",
+      phase: "downloading",
+      source: "github",
+      message: "所有下载源均失败: 下载失败，请到 GitHub 下载最新版本。",
+    },
+  });
+  await new Promise((r) => realSetTimeout(r, 30));
+  assert.strictEqual(els.get("#update-modal-progress").hidden, true);
+  assert.strictEqual(els.get("#update-modal-error").hidden, false);
+  assert.strictEqual(els.get("#update-error-text").textContent, "下载失败，请到 GitHub 下载最新版本。");
+  assert.strictEqual(els.get("#update-error-link").hidden, false);
+  assert.strictEqual(els.get("#update-install-btn").textContent, "重试下载并安装");
+});
+
+test("nav-dot 点击直接弹出更新弹窗并阻止冒泡", async () => {
+  enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+  const dot = stubEl();
+  qsaRegistry.set(".nav-dot", [dot]);
+  await global.checkUpdate();
+  let stopped = false;
+  await dot.dispatch("click", { stopPropagation: () => { stopped = true; } });
+  assert.strictEqual(stopped, true);
+  assert.strictEqual(els.get("#update-modal").hidden, false);
 });
 
 const CLEANUP_PATH = "/app/fnmusic-ext/api/maintenance/cleanup";
@@ -2435,7 +2637,7 @@ function resetOrganize() {
   els.get("#organize-modal").hidden = true;
 }
 
-test("下载存放方式：新 schema 回填保存，旧 schema 不提交未知字段", async () => {
+test("下载文件夹归类方式：新 schema 回填保存，旧 schema 不提交未知字段", async () => {
   enqueue("/app/fnmusic-ext/api/config", {
     values: { FNMUSIC_DOWNLOAD_LAYOUT: "artist_album" },
     schema: { FNMUSIC_DOWNLOAD_LAYOUT: {} },
@@ -2553,6 +2755,50 @@ test("整理 Beta：刷新恢复及重复点击只查询已有任务", async () 
   resetOrganize();
 });
 
+test("整理 Beta：存在未保存编辑时不刷新用户目录、不提交", async () => {
+  reset();
+  resetOrganize();
+  global.clearDirty();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}}; userStorageReady=true; userStorageStatus={users:[{guid:'u1',root:'/old'}]};");
+  global.markDirty("用户目录草稿");
+  enqueue(ORGANIZE_PATH, { ok: true, layout: "flat", requires_user: true, job: null });
+  els.get("#organize-modal").hidden = true;
+
+  await global.openOrganizeModal();
+
+  assert.strictEqual(els.get("#organize-modal").hidden, true);
+  assert.strictEqual(fetchCalls.filter((call) => call.path.endsWith("/api/maintenance/user-storage")).length, 0);
+  assert.strictEqual(fetchCalls.filter((call) => call.path === ORGANIZE_PATH && call.method === "POST").length, 0);
+  assert.ok(els.get("#toast").textContent.includes("请先保存未保存的更改"));
+  global.clearDirty();
+});
+
+test("整理 Beta：用户目录请求期间出现编辑时不覆盖草稿并终止", async () => {
+  reset();
+  resetOrganize();
+  global.clearDirty();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}}; userStorageReady=true; userStorageStatus={users:[{guid:'old-user',root:'/old'}]}; userStorageError='';");
+  const originalFetch = global.fetch;
+  let calls = 0;
+  global.fetch = async () => {
+    calls += 1;
+    global.markDirty("请求期间的新编辑");
+    return { ok: true, status: 200, json: async () => ({ ok: true, users: [{ guid: "new-user", root: "/new" }] }) };
+  };
+  let applied;
+  try {
+    applied = await global.loadUserStorage({ abortIfDirty: true });
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.strictEqual(applied, false);
+  assert.strictEqual(calls, 1);
+  assert.strictEqual(vm.runInThisContext("userStorageStatus.users[0].root"), "/old");
+  assert.strictEqual(vm.runInThisContext("dirty"), true);
+  global.clearDirty();
+});
+
 test("公共歌单用户：切换保留草稿、仅提交修改用户、新用户为空", async () => {
   enqueue("/app/fnmusic-ext/api/config", {
     schema: { FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {} },
@@ -2602,6 +2848,7 @@ test("公共歌单用户：查询失败禁用配置，重试恢复", async () =>
 test("公共歌单用户：切换用户后丢弃旧详情响应", async () => {
   vm.runInThisContext(`
     configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER = {};
+    $("#public-playlists-enabled").checked = true;
     publicUsersReady = true; publicUsers = [{guid:"a"},{guid:"b"}];
     publicUserGuid = "a"; publicSelectionMap = {a:[
       {provider:"musicbox",source:"netease",kind:"playlist",id:"7108"}
@@ -2622,6 +2869,398 @@ test("公共歌单用户：切换用户后丢弃旧详情响应", async () => {
   assert.ok(!els.get("#public-selected").innerHTML.includes("旧用户详情"));
   enqueue("/app/fnmusic-ext/api/config", {values:{}});
   await global.loadConfig();
+});
+
+test("已选歌单拖动：插入下标按静止中线判定上/下半区", async () => {
+  const origins = [
+    { top: 100, height: 60 }, // A
+    { top: 168, height: 60 }, // B
+    { top: 236, height: 60 }, // C
+  ];
+  // 拖 A：落在 B 中线之下、C 中线之上 -> 插到 B 之后
+  assert.strictEqual(global.publicReorderDropIndex(0, 220, origins), 1);
+  // 拖 A：所有其它中线之下 -> 末尾
+  assert.strictEqual(global.publicReorderDropIndex(0, 300, origins), 2);
+  // 拖 A：所有中线之上 -> 原位
+  assert.strictEqual(global.publicReorderDropIndex(0, 50, origins), 0);
+  // 拖 C：落在 A、B 中线之间 -> 插到 A 之后
+  assert.strictEqual(global.publicReorderDropIndex(2, 150, origins), 1);
+  assert.strictEqual(global.publicReorderDropIndex(-1, 150, origins), -1);
+  assert.strictEqual(global.publicReorderDropIndex(0, NaN, origins), 0);
+});
+
+test("已选歌单拖动：让位位移把其余条目推开并留出插入槽", async () => {
+  const origins = [
+    { top: 100, height: 60 },
+    { top: 168, height: 60 },
+    { top: 236, height: 60 },
+  ];
+  // A 插到 B、C 之间：B 上移一格，C 不动，A 的空槽落在 B 与 C 之间
+  assert.deepStrictEqual(global.publicReorderOffsets(0, 1, origins, 8), [68, -68, 0]);
+  // C 插到最前：A、B 各下移一格
+  assert.deepStrictEqual(global.publicReorderOffsets(2, 0, origins, 8), [68, 68, -136]);
+  // 不等高条目按各自高度堆叠，不允许互相压住
+  const uneven = [
+    { top: 0, height: 40 },
+    { top: 48, height: 80 },
+    { top: 136, height: 40 },
+  ];
+  assert.deepStrictEqual(global.publicReorderOffsets(1, 0, uneven, 8), [88, -48, 0]);
+  const tops = global.publicReorderOffsets(1, 0, uneven, 8).map((dy, i) => uneven[i].top + dy);
+  const spans = tops.map((top, i) => [top, top + uneven[i].height]).sort((a, b) => a[0] - b[0]);
+  spans.slice(1).forEach((span, i) => assert.ok(span[0] >= spans[i][1], "让位后条目不能重叠"));
+});
+
+test("已选歌单拖动：只有列表内且视口内的松手才算有效放置", async () => {
+  const rect = { left: 10, top: 20, right: 410, bottom: 620 };
+  const view = { width: 420, height: 800 };
+  assert.strictEqual(global.publicReorderPointerInside(200, 300, rect, view), true);
+  assert.strictEqual(global.publicReorderPointerInside(10, 20, rect, view), true);
+  assert.strictEqual(global.publicReorderPointerInside(410, 620, rect, view), true);
+  assert.strictEqual(global.publicReorderPointerInside(9, 300, rect, view), false);
+  assert.strictEqual(global.publicReorderPointerInside(200, 621, rect, view), false);
+  assert.strictEqual(global.publicReorderPointerInside(500, 300, rect, view), false);
+  assert.strictEqual(global.publicReorderPointerInside(200, 300, rect, { width: 0, height: 0 }), false);
+  assert.strictEqual(global.publicReorderPointerInside(NaN, 300, rect, view), false);
+  assert.strictEqual(global.publicReorderPointerInside(200, 300, { left: 0, top: 0, right: 0, bottom: 0 }, view), false);
+  assert.strictEqual(global.publicReorderPointerInside(200, 300, null, view), false);
+});
+
+test("已选歌单拖动：松手后才提交顺序并打脏，原位与越界不提交", async () => {
+  reset();
+  vm.runInThisContext(`
+    delete configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER;
+    publicSyncAll = false;
+    publicSelection = [
+      {provider:"musicbox",source:"netease",kind:"playlist",id:"a"},
+      {provider:"musicbox",source:"netease",kind:"chart",id:"b"},
+      {provider:"lx",source:"kg",kind:"playlist",id:"c"},
+    ];
+    dirty = false;
+  `);
+  assert.strictEqual(global.reorderPublicSelectionTo(2, 0), true);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["c", "a", "b"]);
+  assert.strictEqual(vm.runInThisContext("dirty"), true);
+  assert.strictEqual(els.get("#save-note").textContent, "公共歌单顺序已修改");
+  assert.strictEqual(global.reorderPublicSelectionTo(1, 1), false);
+  assert.strictEqual(global.reorderPublicSelectionTo(0, 9), false);
+  assert.strictEqual(global.reorderPublicSelectionTo(-1, 0), false);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["c", "a", "b"]);
+  global.movePublicSelection(0, 1);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["a", "c", "b"]);
+  els.get("#public-playlists-enabled").checked = false;
+  assert.strictEqual(global.reorderPublicSelectionTo(0, 2), false);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["a", "c", "b"]);
+  els.get("#public-playlists-enabled").checked = true;
+});
+
+test("已选歌单拖动：长按才浮起卡片，拖动让位，松手提交，拖出列表取消", async () => {
+  reset();
+  vm.runInThisContext(`
+    delete configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER;
+    publicSelection = [
+      {provider:"musicbox",source:"netease",kind:"playlist",id:"a",_name:"A"},
+      {provider:"musicbox",source:"netease",kind:"chart",id:"b",_name:"B"},
+      {provider:"lx",source:"kg",kind:"playlist",id:"c",_name:"C"},
+    ];
+    dirty = false;
+  `);
+  global.renderPublicSelected();
+  const box = els.get("#public-selected");
+  const originalQsa = box.querySelectorAll;
+  const originalRect = box.getBoundingClientRect;
+  const rows = [0, 1, 2].map((index) => {
+    const row = stubEl();
+    row.dataset.publicIndex = String(index);
+    row.closest = (sel) => (sel === "#public-selected .public-selected" ? row : null);
+    row.getBoundingClientRect = () => ({
+      top: 100 + index * 68, height: 60, left: 10, width: 380,
+      right: 390, bottom: 160 + index * 68,
+    });
+    return row;
+  });
+  box.querySelectorAll = (sel) => (sel === ".public-selected" ? rows : []);
+  box.getBoundingClientRect = () => ({ top: 100, left: 10, right: 390, bottom: 296 });
+  const prevWidth = global.window.innerWidth;
+  const prevHeight = global.window.innerHeight;
+  global.window.innerWidth = 800;
+  global.window.innerHeight = 600;
+  try {
+    // 未到 320ms 不浮起
+    global.publicReorderPointerDown({ target: rows[0], button: 0, pointerId: 7, clientX: 100, clientY: 120 });
+    assert.strictEqual(vm.runInThisContext("publicReorderSession.phase"), "pending");
+    await tick(340);
+    assert.strictEqual(vm.runInThisContext("publicReorderSession.phase"), "dragging");
+    assert.ok(document.body._children.some((el) => el.id === "public-reorder-ghost"), "长按后必须浮起卡片");
+    assert.ok(document.body.classList.contains("is-public-reordering"));
+    // 指针拖出列表：松手不得改动顺序
+    global.publicReorderPointerMove({ pointerId: 7, clientX: 500, clientY: 120, preventDefault() {} });
+    global.publicReorderPointerUp({ pointerId: 7, clientX: 500, clientY: 120 });
+    assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["a", "b", "c"]);
+    assert.strictEqual(vm.runInThisContext("dirty"), false, "拖出列表取消后不能打脏");
+    assert.strictEqual(document.body.classList.contains("is-public-reordering"), false);
+    assert.strictEqual(vm.runInThisContext("publicReorderSession"), null);
+    // 列表内拖到 B 中线之下、C 中线之上：B 上移让位，源槽下移
+    global.publicReorderPointerDown({ target: rows[0], button: 0, pointerId: 8, clientX: 100, clientY: 120 });
+    await tick(340);
+    global.publicReorderPointerMove({ pointerId: 8, clientX: 100, clientY: 220, preventDefault() {} });
+    assert.strictEqual(vm.runInThisContext("publicReorderSession.dropIndex"), 1);
+    assert.strictEqual(rows[1].style.transform, "translateY(-68px)");
+    assert.strictEqual(rows[0].style.transform, "translateY(68px)");
+    assert.ok(rows[0].classList.contains("is-reorder-source"));
+    global.publicReorderPointerUp({ pointerId: 8, clientX: 100, clientY: 220 });
+    assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["b", "a", "c"]);
+    assert.strictEqual(vm.runInThisContext("dirty"), true);
+    assert.strictEqual(els.get("#save-note").textContent, "公共歌单顺序已修改");
+  } finally {
+    box.querySelectorAll = originalQsa;
+    box.getBoundingClientRect = originalRect;
+    if (prevWidth === undefined) delete global.window.innerWidth; else global.window.innerWidth = prevWidth;
+    if (prevHeight === undefined) delete global.window.innerHeight; else global.window.innerHeight = prevHeight;
+    if (document.body._children) document.body._children = [];
+    vm.runInThisContext("publicReorderSession = null;");
+  }
+});
+
+test("已选歌单拖动：详情重绘保留会话，条目被移除时取消且不改顺序", async () => {
+  reset();
+  vm.runInThisContext(`
+    delete configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER;
+    publicSelection = [
+      {provider:"musicbox",source:"netease",kind:"playlist",id:"a"},
+      {provider:"musicbox",source:"netease",kind:"chart",id:"b"},
+    ];
+    publicReorderSession = {
+      pointerId: 1, from: 0, entryKey: publicEntryKey(publicSelection[0]),
+      phase: "dragging", dropIndex: 0,
+      origins: [{top:0,height:40,left:0,width:300},{top:48,height:40,left:0,width:300}],
+      gap: 8, ghost: null, holdTimer: null, captureEl: null,
+    };
+  `);
+  global.renderPublicSelected();
+  assert.ok(vm.runInThisContext("publicReorderSession !== null"), "同一条目重绘后会话必须保留");
+  vm.runInThisContext("publicSelection.splice(0, 1);");
+  global.renderPublicSelected();
+  assert.strictEqual(vm.runInThisContext("publicReorderSession"), null, "条目被移除后必须取消拖动");
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["b"]);
+});
+
+test("网易账号歌单：只勾选已保存用户，允许全选当前用户和保存空名单", async () => {
+  reset();
+  const key = "FNMUSIC_NETEASE_PLAYLIST_USER_GUIDS";
+  const roster = { ok: true, users: [{ guid: "a", name: "甲" }, { guid: "b", name: "乙" }, { guid: "new", name: "新增" }] };
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: { [key]: {} },
+    values: {
+      FNMUSIC_MUSICDL_ENABLED: "true",
+      FNMUSIC_NETEASE_MY_PLAYLISTS: "true",
+      FNMUSIC_NETEASE_PLAYLIST_RESIDENT: "true",
+      [key]: '["a","b"]',
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", roster);
+  await global.loadConfig();
+  assert.strictEqual(els.get("#netease-playlists-card").hidden, false);
+  const list = els.get("#netease-users-list");
+  assert.deepStrictEqual(list._children.map((row) => row._children[0].checked), [true, true, false]);
+  assert.strictEqual(global.collectConfig()[key], undefined);
+  const first = list._children[0]._children[0];
+  first.checked = false;
+  await first.dispatch("change");
+  assert.strictEqual(global.collectConfig()[key], '["b"]');
+  await els.get("#netease-users-select-all").dispatch("click");
+  assert.strictEqual(global.collectConfig()[key], '["a","b","new"]');
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ...roster, users: [...roster.users, { guid: "later", name: "之后新增" }],
+  });
+  await els.get("#netease-users-retry").dispatch("click");
+  assert.strictEqual(list._children.at(-1)._children[0].checked, false);
+  assert.strictEqual(global.collectConfig()[key], '["a","b","new"]');
+  await els.get("#netease-users-clear").dispatch("click");
+  assert.strictEqual(global.collectConfig()[key], "[]");
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    __rawResponse: true,
+    resp: { ok: false, status: 501, json: async () => ({ detail: "直连模式不支持读取飞牛音乐用户" }) },
+  });
+  await els.get("#netease-users-retry").dispatch("click");
+  assert.strictEqual(global.collectConfig()[key], undefined);
+  assert.ok(els.get("#netease-users-note").textContent.includes("飞牛桌面"));
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", roster);
+  await els.get("#netease-users-retry").dispatch("click");
+  assert.strictEqual(global.collectConfig()[key], "[]");
+});
+
+test("公共歌单：全部用户与个人配置独立记忆并同时提交", async () => {
+  reset();
+  const shared = [{ provider: "musicbox", source: "netease", kind: "chart", id: "all-1" }];
+  const userA = [{ provider: "musicbox", source: "netease", kind: "chart", id: "a-1" }];
+  const userB = [{ provider: "lx", source: "kg", kind: "playlist", id: "b-1" }];
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+    },
+    presence: { FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: true },
+    values: {
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "false",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: JSON.stringify(shared),
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: JSON.stringify({ a: userA, b: userB }),
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ok: true,
+    users: [{ guid: "a", name: "甲" }, { guid: "b", name: "乙" }],
+    public_playlists_by_user: { a: userA, b: userB },
+  });
+  await global.loadConfig();
+  await global.selectPublicUser("a");
+  vm.runInThisContext(`publicSelection.push(
+    {provider:"musicbox",source:"netease",kind:"chart",id:"a-2"}
+  ); stashPublicUser(true);`);
+  global.movePublicSelection(1, -1);
+  vm.runInThisContext(`
+    publicSelection.splice(1, 1);
+    stashPublicUser(true);
+  `);
+  await global.selectPublicUser("b");
+  vm.runInThisContext(`publicSelection.push(
+    {provider:"lx",source:"kg",kind:"playlist",id:"b-2"}
+  ); stashPublicUser(true);`);
+  await global.selectPublicUser("a");
+
+  els.get("#public-playlists-sync-all").checked = true;
+  await els.get("#public-playlists-sync-all").dispatch("change");
+  assert.strictEqual(vm.runInThisContext("publicSyncAll"), true);
+  assert.strictEqual(els.get("#public-user").disabled, true);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["all-1"]);
+  vm.runInThisContext(`publicSelection.push(
+    {provider:"musicbox",source:"netease",kind:"chart",id:"all-2"}
+  ); stashPublicUser(true);`);
+  global.movePublicSelection(1, -1);
+  vm.runInThisContext(`
+    publicSelection.splice(1, 1);
+    stashPublicUser(true);
+  `);
+
+  els.get("#public-playlists-sync-all").checked = false;
+  await els.get("#public-playlists-sync-all").dispatch("change");
+  assert.strictEqual(vm.runInThisContext("publicSyncAll"), false);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["a-2"]);
+  let values = global.collectConfig();
+  assert.strictEqual(values.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL, false);
+  assert.deepStrictEqual(
+    JSON.parse(values.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION).map(({id}) => id),
+    ["all-2"],
+  );
+  const changes = JSON.parse(values.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER);
+  assert.deepStrictEqual(changes.a.map(({id}) => id), ["a-2"]);
+  assert.deepStrictEqual(changes.b.map(({id}) => id), ["b-1", "b-2"]);
+
+  // 保存后的完整回填恢复两套草稿；随后共享列表显式清空也必须持久化为 []。
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+    },
+    presence: { FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: true },
+    values: {
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "false",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: JSON.stringify([{ ...shared[0], id: "all-2" }]),
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: JSON.stringify({
+        a: [{ ...userA[0], id: "a-2" }],
+        b: [{ ...userB[0], id: "b-1" }, { ...userB[0], id: "b-2" }],
+      }),
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ok: true,
+    users: [{ guid: "a", name: "甲" }, { guid: "b", name: "乙" }],
+    public_playlists_by_user: {
+      a: [{ ...userA[0], id: "a-2" }],
+      b: [{ ...userB[0], id: "b-1" }, { ...userB[0], id: "b-2" }],
+    },
+  });
+  await global.loadConfig();
+  await global.selectPublicUser("a");
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["a-2"]);
+  els.get("#public-playlists-sync-all").checked = true;
+  await els.get("#public-playlists-sync-all").dispatch("change");
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection.map(({id})=>id)"), ["all-2"]);
+  vm.runInThisContext(`
+    publicSelection.splice(0, 1);
+    stashPublicUser(true);
+  `);
+  values = global.collectConfig();
+  assert.deepStrictEqual(JSON.parse(values.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION), []);
+
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+    },
+    presence: { FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: true },
+    values: {
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: "[]",
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: JSON.stringify({ a: [], b: [] }),
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ok: true,
+    users: [{ guid: "a", name: "甲" }, { guid: "b", name: "乙" }],
+    public_playlists_by_user: { a: [], b: [] },
+  });
+  await global.loadConfig();
+  assert.strictEqual(vm.runInThisContext("publicSyncAll"), true);
+  assert.deepStrictEqual(vm.runInThisContext("publicSelection"), []);
+});
+
+test("公共歌单：共享模式用户查询失败仍可编辑全部列表", async () => {
+  reset();
+  const shared = [{ provider: "musicbox", source: "netease", kind: "chart", id: "all" }];
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+    },
+    values: {
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: JSON.stringify(shared),
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: "{}",
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", new Error("数据库不可读"));
+  await global.loadConfig();
+  assert.strictEqual(vm.runInThisContext("publicSelectionEditable()"), true);
+  assert.strictEqual(els.get("#public-user").disabled, true);
+  assert.strictEqual(els.get("#public-playlists-browser").hidden, false);
+  assert.ok(els.get("#public-users-note").textContent.includes("共享"));
+  assert.strictEqual(global.setPublicSelection({
+    provider: "lx", source: "kg", kind: "playlist", id: "new", name: "新歌单",
+  }, true), true);
+});
+
+test("公共歌单：旧后端缺少全用户开关时禁用且不提交未知字段", async () => {
+  reset();
+  vm.runInThisContext(`
+    configSchema = { FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {} };
+    configValues = {
+      FNMUSIC_NETEASE_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: "{}",
+    };
+    configPresence = {};
+    applyConfigToForm();
+  `);
+  assert.strictEqual(els.get("#public-playlists-sync-all").disabled, true);
+  assert.strictEqual(
+    global.collectConfig().FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL,
+    undefined,
+  );
 });
 
 test("洛雪超时设置：loadConfig 回填默认与已存参数 + 输入标脏", async () => {
@@ -2725,20 +3364,83 @@ test("洛雪超时设置：面板隐藏时即使包含无效值也不阻断保�
   assert.strictEqual("LX_PROBE_TIMEOUT" in cfg, false);
 });
 
+test("Web 搜索结果数量：loadConfig 回填默认与已存值 + 输入标脏", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: {} } });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-web-limit").value, "50");
+  assert.strictEqual(els.get("#search-web-limit").disabled, false);
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: "120" },
+    schema: { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: {} },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-web-limit").value, "120");
+
+  els.get("#save-bar").classList.remove("show");
+  els.get("#search-web-limit").dispatch("input");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), true);
+});
+
+test("Web 搜索结果数量：collectConfig 校验 1–200 整数，空白按默认提交", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: {} } });
+  await global.loadConfig();
+
+  for (const [text, expected] of [["80", 80], ["1", 1], ["200", 200], ["", 50], ["   ", 50]]) {
+    els.get("#search-web-limit").value = text;
+    assert.strictEqual(global.collectConfig().FNMUSIC_WEB_SEARCH_RESULT_LIMIT, expected, text);
+  }
+  for (const bad of ["0", "201", "-3", "12.5", "abc"]) {
+    els.get("#search-web-limit").value = bad;
+    assert.throws(() => global.collectConfig(), /Web 搜索结果数量必须是 1–200 的整数/, bad);
+  }
+  els.get("#search-web-limit").value = "80";
+});
+
+test("Web 搜索结果数量：旧后端缺 schema 时禁用且不提交未知键", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: "80" } });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-web-limit").disabled, true);
+  assert.strictEqual(els.get("#search-web-limit").value, "80");
+  els.get("#search-web-limit").value = "999"; // 即使无效也不提交，不阻断保存
+  const cfg = global.collectConfig();
+  assert.ok(!("FNMUSIC_WEB_SEARCH_RESULT_LIMIT" in cfg));
+});
+
+test("HTML：搜索设置含 Web 搜索结果数量输入与问号说明", () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const field = /<input class="input" id="search-web-limit" type="number" min="1" max="200" step="1"/;
+  assert.ok(field.test(html), "搜索设置卡片应有 #search-web-limit 数字输入（1-200）");
+  const help = html.match(/<template data-help-id="search">[\s\S]*?<\/template>/);
+  assert.ok(help, "搜索设置帮助模板存在");
+  assert.ok(help[0].includes("不会自动请求下一页"), "帮助需说明官方网页单曲不翻页");
+  assert.ok(help[0].includes("适度设置"), "帮助需引导适度设置数值");
+  assert.ok(help[0].includes("不影响 App"), "帮助需说明不影响 App");
+});
+
 test("导航折叠：一级纯折叠不跳页、不标脏，localStorage 记忆状态", async () => {
   reset();
   const storageTitle = els.get("#nav-storage-title");
   const storageSubs = els.get("#nav-storage-subs");
   const advancedTitle = els.get("#nav-advanced-title");
   const advancedSubs = els.get("#nav-advanced-subs");
+  const experimentalTitle = els.get("#nav-experimental-title");
+  const experimentalSubs = els.get("#nav-experimental-subs");
 
   // 首访收起
   global.setNavGroupExpanded("storage", false, false);
   global.setNavGroupExpanded("advanced", false, false);
+  global.setNavGroupExpanded("experimental", false, false);
   assert.strictEqual(storageTitle.getAttribute("aria-expanded"), "false");
   assert.strictEqual(storageSubs.hidden, true);
   assert.strictEqual(advancedTitle.getAttribute("aria-expanded"), "false");
   assert.strictEqual(advancedSubs.hidden, true);
+  assert.strictEqual(experimentalTitle.getAttribute("aria-expanded"), "false");
+  assert.strictEqual(experimentalSubs.hidden, true);
 
   // 点击展开储存
   await storageTitle.dispatch("click");
@@ -2760,6 +3462,13 @@ test("导航折叠：一级纯折叠不跳页、不标脏，localStorage 记忆�
   assert.strictEqual(advancedSubs.hidden, false);
   assert.strictEqual(global.window.localStorage.getItem("fnmusic-nav-advanced-expanded"), "true");
   assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+
+  // 点击展开实验功能
+  await experimentalTitle.dispatch("click");
+  assert.strictEqual(experimentalTitle.getAttribute("aria-expanded"), "true");
+  assert.strictEqual(experimentalSubs.hidden, false);
+  assert.strictEqual(global.window.localStorage.getItem("fnmusic-nav-experimental-expanded"), "true");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
 });
 
 test("导航切页：切子页自动展开一级分组并联动高亮", () => {
@@ -2768,8 +3477,11 @@ test("导航切页：切子页自动展开一级分组并联动高亮", () => {
   const storageSubs = els.get("#nav-storage-subs");
   const advancedTitle = els.get("#nav-advanced-title");
   const advancedSubs = els.get("#nav-advanced-subs");
+  const experimentalTitle = els.get("#nav-experimental-title");
+  const experimentalSubs = els.get("#nav-experimental-subs");
   const bottomStorage = els.get("#bottom-storage-trigger");
   const bottomAdvanced = els.get("#bottom-advanced-trigger");
+  const bottomExperimental = els.get("#bottom-experimental-trigger");
 
   // 切到 tee（边听边存）
   global.switchPage("tee");
@@ -2788,13 +3500,40 @@ test("导航切页：切子页自动展开一级分组并联动高亮", () => {
   assert.strictEqual(bottomAdvanced.classList.contains("active"), true);
   assert.strictEqual(storageTitle.classList.contains("active"), false);
   assert.strictEqual(bottomStorage.classList.contains("active"), false);
+  assert.strictEqual(experimentalTitle.classList.contains("active"), false);
+  assert.strictEqual(bottomExperimental.classList.contains("active"), false);
+
+  // 切到 exp-layout（目录归类与整理）
+  global.switchPage("exp-layout");
+  assert.strictEqual(experimentalTitle.getAttribute("aria-expanded"), "true");
+  assert.strictEqual(experimentalSubs.hidden, false);
+  assert.strictEqual(experimentalTitle.classList.contains("active"), true);
+  assert.strictEqual(bottomExperimental.classList.contains("active"), true);
+  assert.strictEqual(storageTitle.classList.contains("active"), false);
+  assert.strictEqual(advancedTitle.classList.contains("active"), false);
 
   // 切到 settings（常规页）
   global.switchPage("settings");
   assert.strictEqual(storageTitle.classList.contains("active"), false);
   assert.strictEqual(advancedTitle.classList.contains("active"), false);
+  assert.strictEqual(experimentalTitle.classList.contains("active"), false);
   assert.strictEqual(bottomStorage.classList.contains("active"), false);
   assert.strictEqual(bottomAdvanced.classList.contains("active"), false);
+  assert.strictEqual(bottomExperimental.classList.contains("active"), false);
+});
+
+test("导航归属：「搜索设置」保留在高级分组并联动展开高亮", () => {
+  reset();
+  const advancedTitle = els.get("#nav-advanced-title");
+  const advancedSubs = els.get("#nav-advanced-subs");
+  const storageSubs = els.get("#nav-storage-subs");
+  global.switchPage("search");
+  assert.strictEqual(advancedTitle.getAttribute("aria-expanded"), "true", "搜索页应展开高级分组");
+  assert.strictEqual(advancedSubs.hidden, false);
+  assert.strictEqual(advancedTitle.classList.contains("active"), true);
+  assert.notStrictEqual(storageSubs.hidden, undefined, "储存分组仍可独立折叠");
+  global.switchPage("overview");
+  assert.strictEqual(advancedTitle.classList.contains("active"), false, "切走后父级高亮清除");
 });
 
 test("移动底导航：父项弹子菜单支持外点/Escape/focus返回", async () => {
@@ -2828,6 +3567,25 @@ test("移动底导航：父项弹子菜单支持外点/Escape/focus返回", asyn
 
   // 外点关闭并 focus 返回 trigger
   await global.window.dispatch("click", { target: otherEl });
+  assert.strictEqual(menu.hidden, true);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
+  assert.strictEqual(global.document.activeElement, trigger);
+});
+
+test("移动底导航：实验功能子菜单独立打开并回焦", async () => {
+  reset();
+  els.get("#cleanup-modal").hidden = true;
+  els.get("#organize-modal").hidden = true;
+  const trigger = els.get("#bottom-experimental-trigger");
+  const menu = els.get("#bottom-experimental-menu");
+
+  menu.hidden = true;
+  trigger.setAttribute("aria-expanded", "false");
+  await trigger.dispatch("click");
+  assert.strictEqual(menu.hidden, false);
+  assert.strictEqual(trigger.getAttribute("aria-expanded"), "true");
+
+  await global.window.dispatch("keydown", { key: "Escape", preventDefault: () => {} });
   assert.strictEqual(menu.hidden, true);
   assert.strictEqual(trigger.getAttribute("aria-expanded"), "false");
   assert.strictEqual(global.document.activeElement, trigger);
@@ -3158,7 +3916,7 @@ test("关于页打赏二维码：图片加载失败触发 onerror 时自动隐�
   assert.strictEqual(alipayWrap.hidden, false);
   assert.strictEqual(donateCard.hidden, false);
 
-  // 支付宝二维码也加载失败 → 隐藏支付宝项并收起外层打赏卡片
+  // 支付宝二维码也加载失败 → 隐藏支付宝项并收起外层卡片
   alipayImg.onerror();
   assert.strictEqual(alipayWrap.hidden, true);
   assert.strictEqual(donateCard.hidden, true);
@@ -3209,6 +3967,405 @@ test("保存：目录检查立即禁用按钮，重复点击不会发起第二�
   } finally {
     release();
     global.fetch = original;
+  }
+});
+
+test("checkActiveConfigJob：页面初始化恢复未完成任务", async () => {
+  reset();
+  global.CONFIG_JOB_POLL_INTERVAL = 0;
+  // 1. 查询活动任务：发现进行中任务
+  enqueue("/app/fnmusic-ext/api/config/jobs/active", {
+    ok: true,
+    active: true,
+    job: {
+      job_id: "cfg_active_999",
+      status: "running",
+      progress: 80,
+      message: "正在激活洛雪音源...",
+    },
+  });
+  // 2. 轮询至完成
+  enqueue("/app/fnmusic-ext/api/config/jobs/cfg_active_999", {
+    ok: true,
+    job: {
+      job_id: "cfg_active_999",
+      status: "success",
+      progress: 100,
+      result: { ok: true, changed: [], actions: [] },
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/config", { values: {} });
+  enqueue("/app/fnmusic-ext/api/status", { ok: true, current_provider: "none", processes: {} });
+
+  await global.checkActiveConfigJob();
+
+  assert.strictEqual(els.get("#save-btn").disabled, false);
+  assert.strictEqual(els.get("#save-btn").textContent, "保存并生效");
+  assert.ok(els.get("#toast").textContent.includes("配置已保存生效"));
+});
+
+test("HTML/CSS：平台批量测试 UI 入口与表格容器", () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "static", "style.css"), "utf8");
+  for (const id of ["platform-test-btn", "platform-test-panel", "platform-test-keyword",
+                    "platform-test-concurrency", "platform-test-start", "platform-test-stop",
+                    "platform-test-progress-wrap", "platform-test-progress", "platform-test-progress-text",
+                    "platform-test-summary", "platform-test-actions", "platform-test-enable-ok",
+                    "platform-test-disable-fail", "platform-test-enable-all", "platform-test-disable-all",
+                    "platform-test-table", "platform-test-tbody"]) {
+    assert.ok(html.includes(`id="${id}"`), `HTML 必须包含 id="${id}"`);
+  }
+  assert.ok(css.includes(".data-table"), "CSS 必须包含 .data-table 样式");
+  assert.ok(css.includes(".progress-bar"), "CSS 必须包含 .progress-bar 样式");
+});
+
+test("平台测试：轮询临时失败后继续查询", async () => {
+  reset();
+  vm.runInThisContext('clearTimeout(platformTestTimer); platformTestJob = {job_id:"retry", status:"running", results:[], progress:{done:0,total:1}};');
+  enqueue("/app/fnmusic-ext/api/platforms/test/status", new Error("temporary outage"));
+  await global.pollPlatformTestJob();
+  assert.ok(els.get("#platform-test-summary").textContent.includes("将重试"));
+  assert.ok(vm.runInThisContext("platformTestTimer !== null"));
+  enqueue("/app/fnmusic-ext/api/platforms/test/status",
+    {ok:true, status:"done", results:[], progress:{done:1,total:1}});
+  await global.pollPlatformTestJob();
+  assert.strictEqual(els.get("#platform-test-start").disabled, false);
+  assert.strictEqual(vm.runInThisContext("platformTestTimer"), null);
+});
+
+test("平台测试：停止后迟到的轮询不覆盖状态", async () => {
+  reset();
+  vm.runInThisContext('platformTestJob = {job_id:"stop", status:"running", results:[], progress:{done:0,total:1}};');
+  let release;
+  enqueue("/app/fnmusic-ext/api/platforms/test/status", {__rawResponse:true, resp:{
+    ok:true, status:200, json:() => new Promise((resolve) => { release = resolve; }),
+  }});
+  const polling = global.pollPlatformTestJob();
+  await tick(0);
+  enqueue("/app/fnmusic-ext/api/platforms/test/stop", {ok:true});
+  await global.stopPlatformTest();
+  release({ok:true, status:"running", results:[], progress:{done:0,total:1}});
+  await polling;
+  assert.strictEqual(vm.runInThisContext("platformTestJob.status"), "cancelled");
+  assert.ok(els.get("#platform-test-summary").textContent.includes("已停止"));
+  assert.strictEqual(els.get("#platform-test-start").disabled, false);
+});
+
+test("平台测试：停止失败保留任务并允许重试", async () => {
+  reset();
+  vm.runInThisContext('platformTestJob = {job_id:"stop-fail", status:"running", results:[], progress:{done:0,total:1}};');
+  enqueue("/app/fnmusic-ext/api/platforms/test/stop", new Error("unavailable"));
+  await global.stopPlatformTest();
+  assert.strictEqual(vm.runInThisContext("platformTestJob.status"), "running");
+  assert.strictEqual(els.get("#platform-test-stop").disabled, false);
+  assert.ok(els.get("#platform-test-summary").textContent.includes("停止失败"));
+});
+
+test("平台测试：记录过期恢复开始按钮", async () => {
+  reset();
+  vm.runInThisContext('platformTestJob = {job_id:"expired", status:"running", results:[], progress:{done:0,total:1}};');
+  enqueue("/app/fnmusic-ext/api/platforms/test/status", {__rawResponse:true, resp:{
+    ok:false, status:404, json:async () => ({error:"job not found or expired"}),
+  }});
+  await global.pollPlatformTestJob();
+  assert.strictEqual(vm.runInThisContext("platformTestJob.status"), "expired");
+  assert.strictEqual(els.get("#platform-test-start").disabled, false);
+});
+
+test("洛雪源 CPU 异常：按稳定 ID 显示红标，同名源不串告警", async () => {
+  vm.runInThisContext(`
+    lxSourceList = [
+      {id: "a.js", name: "同名源", url: "file:///data/lxserver/users/source/_open/a.js", active: true},
+      {id: "b.js", name: "同名源", url: "file:///data/lxserver/users/source/_open/b.js", active: true},
+    ];
+    lxSourceOrder = [];
+    lxRuntimeSnapshot = {state: "ready", sources: [
+      {id: "a.js", name: "同名源", status: "success", runtime_id: "r1", resource_usage: {
+        abnormal: true, cpu_percent: 78.4, threshold_percent: 50, required_duration_s: 180,
+        high_duration_s: 185, monitoring_status: "ok", runtime_id: "r1",
+        detected_at: "2026-01-01T00:00:00Z", reason: "sustained_source_cpu"}},
+      {id: "b.js", name: "同名源", status: "success", runtime_id: "r2", resource_usage: {
+        abnormal: false, cpu_percent: 2.1, threshold_percent: 50, required_duration_s: 180,
+        high_duration_s: 0, monitoring_status: "ok", runtime_id: "r2", detected_at: ""}},
+    ]};
+    lxCpuAlerts.clear();
+    lxRuntimeStatusUnknown = false;
+    syncLxCpuAlerts(lxRuntimeSnapshot.sources);
+    syncLxSourceOrder();
+    renderLxSourceList();
+  `);
+  const html = els.get("#lx-source-list").innerHTML;
+  assert.strictEqual((html.match(/class="lx-cpu-alert"/g) || []).length, 1);
+  assert.ok(html.includes('data-cpu-source-id="a.js"'));
+  assert.ok(html.includes("资源异常占用"));
+  assert.ok(html.includes('aria-label="资源异常占用：同名源，查看判定说明"'));
+  assert.ok(!html.includes('data-cpu-source-id="b.js"'));
+});
+
+test("洛雪源 CPU 异常：刷新失败保留红标，新运行实例才清除", async () => {
+  reset();
+  const ready = (runtimeId, abnormal) => ({
+    version: "t", current_provider: "lxmusic", processes: {}, services: {},
+    lx_source: {state: "ready", sources: [{
+      id: "a.js", name: "源A", status: "success", runtime_id: runtimeId,
+      resource_usage: {abnormal, cpu_percent: abnormal ? 70 : 1,
+        threshold_percent: 50, required_duration_s: 180, high_duration_s: abnormal ? 181 : 0,
+        monitoring_status: "ok", runtime_id: runtimeId, detected_at: abnormal ? "2026-01-01T00:00:00Z" : ""},
+    }]},
+  });
+  vm.runInThisContext(`lxSourceList = [{id: "a.js", name: "源A", url: "file:///a.js", active: true}];
+    lxSourceOrder = []; lxCpuAlerts.clear(); lxRuntimeStatusUnknown = false;`);
+  enqueue("/app/fnmusic-ext/api/status", ready("r1", true));
+  await global.loadStatus();
+  assert.ok(els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'));
+  enqueue("/app/fnmusic-ext/api/status", new Error("状态接口超时"));
+  await global.loadStatus();
+  assert.ok(els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'),
+    "刷新失败不能清除已确认的告警");
+  enqueue("/app/fnmusic-ext/api/status", ready("r1", false));
+  await global.loadStatus();
+  assert.ok(els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'),
+    "同一运行实例的低载读数不能自动解除告警");
+  enqueue("/app/fnmusic-ext/api/status", ready("r2", false));
+  await global.loadStatus();
+  assert.ok(!els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'),
+    "新运行实例应清除旧告警");
+});
+
+test("洛雪源 CPU 异常：快照暂时缺源不清标，显式停止才清除", async () => {
+  reset();
+  vm.runInThisContext(`lxSourceList = [{id: "a.js", name: "源A", url: "file:///a.js", active: true}];
+    lxSourceOrder = []; lxCpuAlerts.clear();
+    lxCpuAlerts.set("a.js", {sourceId: "a.js", name: "源A", runtimeId: "r1", cpuPercent: 70});
+    lxRuntimeStatusUnknown = false;
+    renderLxSourceList();`);
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t", current_provider: "lxmusic", processes: {}, services: {},
+    lx_source: {state: "ready", sources: []},
+  });
+  await global.loadStatus();
+  assert.ok(els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'),
+    "快照暂时缺源不能当作已停用");
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t", current_provider: "lxmusic", processes: {}, services: {},
+    lx_source: {state: "ready", sources: [{
+      id: "a.js", name: "源A", status: "stopped", process_state: "stopped", runtime_id: "",
+      resource_usage: {abnormal: false, monitoring_status: "stopped", runtime_id: ""},
+    }]},
+  });
+  await global.loadStatus();
+  assert.ok(!els.get("#lx-source-list").innerHTML.includes('data-cpu-source-id="a.js"'),
+    "显式 stopped 状态应清除红标");
+});
+
+test("洛雪源 CPU 异常：只有确认成功的停用才清除红标", async () => {
+  vm.runInThisContext(`
+    lxSourceList = [{id: "a.js", name: "源A", url: "file:///a.js", active: false}];
+    lxRuntimeSnapshot = {state: "ready", sources: [
+      {id: "a.js", name: "源A", url: "file:///a.js", status: "success"},
+      {id: "b.js", name: "源A", url: "file:///b.js", status: "success"},
+    ]};
+    lxCpuAlerts.clear();
+    lxCpuAlerts.set("a.js", {sourceId: "a.js", name: "源A", runtimeId: "r1", cpuPercent: 70});
+    lxCpuAlerts.set("b.js", {sourceId: "b.js", name: "源A", runtimeId: "r2", cpuPercent: 60});
+  `);
+  global.clearLxCpuAlertsAfterSavedConfig({
+    complete: false,
+    actions: [
+      {kind: "lx_activate", op: "deactivate", ok: false, url: "file:///a.js", source: "源A"},
+      {kind: "lx_activate", op: "deactivate", ok: true, url: "file:///b.js", source: "源A"},
+    ],
+  });
+  assert.strictEqual(vm.runInThisContext('lxCpuAlerts.has("a.js")'), true,
+    "停用结果未确认时不能清除告警");
+  assert.strictEqual(vm.runInThisContext('lxCpuAlerts.has("b.js")'), false,
+    "同名源只清除确认停用的稳定 ID");
+  global.clearLxCpuAlertsAfterSavedConfig({
+    complete: true,
+    actions: [{kind: "lx_activate", op: "deactivate", ok: true, url: "file:///a.js", source: "源A"}],
+  });
+  assert.strictEqual(vm.runInThisContext('lxCpuAlerts.has("a.js")'), false,
+    "确认停用后清除告警");
+});
+
+test("洛雪源 CPU 异常：帮助弹窗复用焦点往返并在重绘后改绑按钮", async () => {
+  const template = stubEl();
+  template.dataset.helpId = "lx-source-cpu";
+  global.helpTemplates = [template];
+  els.get("#help-modal").hidden = true;
+  vm.runInThisContext(`
+    lxSourceList = [{id: "a.js", name: "源A", url: "file:///a.js", active: true}];
+    lxSourceOrder = [];
+    lxRuntimeSnapshot = {state: "ready", sources: [{id: "a.js", name: "源A", status: "success",
+      resource_usage: {abnormal: true, cpu_percent: 80, threshold_percent: 50,
+        required_duration_s: 180, high_duration_s: 181, monitoring_status: "ok",
+        runtime_id: "r1", detected_at: "2026-01-01T00:00:00Z"}}]};
+    lxCpuAlerts.clear();
+    syncLxCpuAlerts(lxRuntimeSnapshot.sources);
+  `);
+  const trigger = stubEl();
+  trigger.getAttribute = () => "查看资源异常占用";
+  const item = vm.runInThisContext("lxSourceList[0]");
+  global.openLxCpuHelp(item, trigger);
+  assert.strictEqual(els.get("#help-modal").hidden, false);
+  assert.strictEqual(els.get("#help-title").textContent, "资源异常占用");
+  assert.strictEqual(vm.runInThisContext("lxCpuHelpSourceId"), "a.js");
+  global.closeHelp();
+  assert.strictEqual(document.activeElement, trigger);
+
+  const replacement = stubEl();
+  replacement.dataset.cpuSourceId = "a.js";
+  const list = els.get("#lx-source-list");
+  list.querySelectorAll = (selector) => selector === ".lx-cpu-alert" ? [replacement] : [];
+  vm.runInThisContext(`$("#help-modal").hidden = false; lxCpuHelpSourceId = "a.js"; helpReturnFocus = null;
+    renderLxSourceList();`);
+  assert.strictEqual(vm.runInThisContext("helpReturnFocus"), replacement);
+  vm.runInThisContext(`$("#help-modal").hidden = true; lxCpuHelpSourceId = "";`);
+});
+
+test("扫描状态展示：outcome 码映射与墙钟时间渲染", () => {
+  // 友好文案映射
+  assert.strictEqual(global.scanOutcomeText("ok"), "扫描成功");
+  assert.strictEqual(global.scanOutcomeText("admin_120001"), "管理员登录失败（120001）");
+  assert.strictEqual(global.scanOutcomeText("http_500"), "官方响应 HTTP 500");
+  assert.strictEqual(global.scanOutcomeText("business_unconfirmed"), "官方业务码未确认");
+  assert.strictEqual(global.scanOutcomeText("exception"), "发送异常");
+  assert.strictEqual(global.scanOutcomeText("some_new_code"), "some_new_code");
+  assert.strictEqual(global.scanOutcomeText(""), "");
+  // 时间格式化：非法值返回空，合法值形如 2026-11-21 13:45:32
+  assert.strictEqual(global.formatScanTime(0), "");
+  assert.strictEqual(global.formatScanTime("abc"), "");
+  assert.match(global.formatScanTime(1795238086.97), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  // 行文案：成功带时间、失败带原因与时间、无结果显示占位
+  const line = global.scanStatusLine({ scan_status: "ok", scan_last_at: 1795238086.97 });
+  assert.ok(line.startsWith("扫描成功 · ") && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(line));
+  const failed = global.scanStatusLine({ scan_status: "admin_120001", scan_last_at: 1795238086.97 });
+  assert.ok(failed.startsWith("扫描失败：管理员登录失败（120001） · "));
+  const bare = global.scanStatusLine({ scan_status: "exception", scan_last_at: 0 });
+  assert.strictEqual(bare, "扫描失败：发送异常");
+  assert.strictEqual(global.scanStatusLine({}), "尚无结果");
+  assert.strictEqual(global.scanStatusLine({ scan_status: "running" }), "扫描进行中…");
+  assert.strictEqual(global.scanStatusLine({ scan_status: "pending" }), "等待扫描…");
+  assert.strictEqual(global.scanStatusLine({ scan_status: "ok", scan_last_at: 1e20 }), "扫描成功");
+});
+
+/* ------------------------------------------------ 按用户保存：目录改名提示 */
+const USER_STORAGE_PATH = "/app/fnmusic-ext/api/maintenance/user-storage";
+
+test("按用户保存：开关关闭也显示目录改名结果，冲突路径被转义", async () => {
+  reset();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}};");
+  els.get("#tee-save-by-user").checked = false;
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: false, global_root: "/music", layout: "flat", admin_configured: true,
+    users: [{ guid: "u1", name: "张三", role: "admin", root: "/music/users/张三.1a2b3c4d" }],
+    stale_user_guids: [],
+    dir_migration: {
+      migrated: [{ guid: "u1", from: "/music/users/0f1e2d3c4b5a6978", to: "/music/users/张三.1a2b3c4d" }],
+      conflicts: ["/music/users/<img onerror=1>"], rewritten_refs: 3, scan_requested: true,
+    },
+  });
+  await global.loadUserStorage();
+
+  const html = els.get("#user-storage-stale").innerHTML;
+  assert.ok(html.includes("升级后已把 1 个用户目录改为「用户名.标识」命名"), html);
+  assert.ok(html.includes("已自动请求飞牛音乐重新扫描曲库"), html);
+  assert.ok(html.includes("未能自动改名"), html);
+  assert.ok(html.includes("&lt;img onerror=1&gt;") && !html.includes("<img onerror=1>"), html);
+});
+
+test("按用户保存：未排入扫描时提示手动重扫，且排在失效用户提示之前", async () => {
+  reset();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}};");
+  els.get("#tee-save-by-user").checked = true;
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: true, global_root: "/music", layout: "flat", admin_configured: false,
+    users: [{ guid: "u1", name: "张三", role: "admin", root: "/music/users/张三.1a2b3c4d" }],
+    stale_user_guids: ["old-user"],
+    dir_migration: {
+      migrated: [{ guid: "u1", from: "/music/users/0f1e2d3c4b5a6978", to: "/music/users/张三.1a2b3c4d" }],
+      conflicts: [], rewritten_refs: 0, scan_requested: false,
+    },
+  });
+  await global.loadUserStorage();
+
+  const html = els.get("#user-storage-stale").innerHTML;
+  assert.ok(html.includes("请手动在飞牛音乐中重新扫描曲库"), html);
+  assert.ok(html.includes("以下配置对应的用户已不在飞牛音乐中"), html);
+  assert.ok(html.indexOf("升级后已把 1 个") < html.indexOf("以下配置对应的用户"), html);
+});
+
+test("按用户保存：本次未改名的目录单独提示，不算冲突", async () => {
+  reset();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}};");
+  els.get("#tee-save-by-user").checked = false;
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: false, global_root: "/music", layout: "flat",
+    users: [{ guid: "u1", name: "张三", root: "/music/users/0f1e2d3c4b5a6978" }], stale_user_guids: [],
+    dir_migration: {
+      migrated: [], conflicts: [], deferred: ["/music/users/0f1e2d3c4b5a6978 <b>"],
+      rewritten_refs: 0, scan_requested: false,
+    },
+  });
+  await global.loadUserStorage();
+
+  const html = els.get("#user-storage-stale").innerHTML;
+  assert.ok(html.includes("有 1 个用户目录本次未改名"), html);
+  assert.ok(html.includes("飞牛音乐运行后重启本扩展"), html);
+  assert.ok(!html.includes("未能自动改名"), html);
+  assert.ok(html.includes("0f1e2d3c4b5a6978 &lt;b&gt;") && !html.includes("<b>"), html);
+});
+
+test("按用户保存：本次启动没有改名时不显示改名提示", async () => {
+  reset();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}};");
+  els.get("#tee-save-by-user").checked = true;
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: true, global_root: "/music", layout: "flat",
+    users: [{ guid: "u1", name: "张三", root: "/music/users/张三.1a2b3c4d" }], stale_user_guids: [],
+    dir_migration: { migrated: [], conflicts: [], deferred: [], rewritten_refs: 0, scan_requested: false },
+  });
+  await global.loadUserStorage();
+
+  assert.strictEqual(els.get("#user-storage-stale").innerHTML, "");
+});
+
+test("loadStatus：musicdl 可达但搜索健康为 warn 时，概览改黄点并写明原因", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t",
+    current_provider: "musicdl",
+    processes: { musicdl: { state: "RUNNING" }, webui: { state: "RUNNING" } },
+    services: { musicdl: { reachable: true, detail: {}, search: {
+      level: "warn", note: "最近一次搜索异常：咪咕 搜索超时 <script>alert(1)</script>",
+    } } },
+    lx_source: null,
+    previews: {},
+  });
+  await global.loadStatus();
+  const svcHtml = els.get("#ov-services").innerHTML;
+  assert.ok(svcHtml.includes("dot warn"), "搜索异常应显示黄点");
+  assert.ok(svcHtml.includes("咪咕 搜索超时"), "应写明是哪个平台、什么原因");
+  assert.ok(!svcHtml.includes("：正常"), "搜索异常时不应仍显示正常");
+  assert.ok(!svcHtml.includes("<script>"), "搜索健康文案必须 HTML 转义");
+});
+
+test("loadStatus：musicdl 搜索健康为 ok、idle 或字段缺失时，保持原有绿色「正常」", async () => {
+  const base = {
+    version: "t", current_provider: "musicdl",
+    processes: { musicdl: { state: "RUNNING" }, webui: { state: "RUNNING" } },
+    lx_source: null, previews: {},
+  };
+  for (const search of [undefined, { level: "ok", note: "搜索正常：酷我 5 首" }, { level: "idle", note: "" }]) {
+    reset();
+    const musicdl = { reachable: true, detail: {} };
+    if (search) musicdl.search = search;
+    enqueue("/app/fnmusic-ext/api/status", { ...base, services: { musicdl } });
+    await global.loadStatus();
+    const svcHtml = els.get("#ov-services").innerHTML;
+    assert.strictEqual(
+      svcHtml, '<span class="state-line"><span class="dot ok"></span>musicdl：正常</span>');
+    assert.ok(!svcHtml.includes("dot warn"), "非 warn 等级不得出现黄点");
   }
 });
 

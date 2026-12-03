@@ -14,7 +14,7 @@ fnmusic-ext 洛雪音源适配服务 (基于 lxserver 后端)。
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 import math
 import json
@@ -42,10 +42,20 @@ from lxserver_client import (
     UnsafeVmRequired,
     is_lxserver_unreachable,
     map_lxserver_song,
+    normalize_catalog_album,
+    normalize_catalog_artist,
     normalize_source,
     parse_interval_to_seconds,
     SourceOperationBusy,
     serialize_source_operation,
+)
+from managed_client import ManagedLxServerClient
+from source_runtime import (
+    SourceProcessBusy,
+    SourceProcessUnavailable,
+    SourceResolveTimeout,
+    SourceRuntimeError,
+    SourceRuntimeManager,
 )
 from playback_policy import (
     CandidateFinder,
@@ -166,11 +176,13 @@ def _reload_timeout_settings() -> dict[str, float]:
         _URL_CACHE_GEN += 1
     return {key: float(CONF[key]) for key, _, _ in _TIMEOUT_ENV_KEYS}
 
-# 全局客户端实例
-LXSERVER = LxServerClient(
+# 共享 lxserver 负责搜索/歌词/榜单；源生命周期与解析由独立进程管理器接管。
+SOURCE_RUNTIME = SourceRuntimeManager()
+LXSERVER = ManagedLxServerClient(
     base_url=os.environ.get("LXSERVER_URL", DEFAULT_LXSERVER_URL),
     admin_password=os.environ.get("LXSERVER_ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD),
     timeout=CONF["resolver_timeout"],
+    manager=SOURCE_RUNTIME,
     # songInfo 磁盘持久化（issue #49）：重启后榜单/搜索反查缓存不丢，
     # 关键词型源脚本冷启动仍能按真实歌名歌手取链
     store_path=os.path.join(CONF["data_dir"], "songinfo_store.json"),
@@ -178,6 +190,11 @@ LXSERVER = LxServerClient(
 
 # 内存曲目缓存: id -> {"item": dict, "ts": float}
 _SONG_CACHE: dict[str, dict] = {}
+_CATALOG_CACHE: dict[tuple, dict] = {}
+_CATALOG_INFLIGHT: dict[tuple, asyncio.Task] = {}
+_CATALOG_CACHE_TTL_S = 120.0
+_CATALOG_CACHE_ERR_TTL_S = 5.0
+_CATALOG_CACHE_MAX = 64
 # 播放直链缓存: (canonical_id, tier) -> {"data": dict | None, "ts": float}；data=None 为失败负缓存
 _URL_CACHE: dict[tuple[str, str], dict] = {}
 # 同键在途解析合并：key -> Future（与 musicdl SingleFlight 同型的 shielded-future 去重）
@@ -828,6 +845,7 @@ async def _attempt_pinned(
                 exclude_api_sources=exclude_sources,
                 request_timeout=resolve_budget,
                 auto_switch_api_source=False,
+                source_id=script.id,
             )
     except TimeoutError:
         # 仅真正用满单次解析上限的超时可设置短暂歌曲候选冷却。
@@ -837,6 +855,16 @@ async def _attempt_pinned(
             logger.warning("lxserver 播放解析内部故障: %s", type(exc).__name__)
             return _AttemptResult(service_error=True)
         return _AttemptResult(timeout=True, resolve_timeout=full_resolver_budget)
+    except (SourceResolveTimeout, SourceProcessBusy):
+        return _AttemptResult(timeout=True, resolve_timeout=full_resolver_budget)
+    except SourceProcessUnavailable as exc:
+        logger.warning("洛雪源进程不可用 script=%s platform=%s code=%s",
+                       script.id, platform, exc.code)
+        return _AttemptResult(failure=True)
+    except SourceRuntimeError as exc:
+        logger.warning("洛雪源运行时错误 script=%s platform=%s stage=%s code=%s",
+                       script.id, platform, exc.stage, exc.code)
+        return _AttemptResult(failure=True)
     except Exception as exc:
         if is_lxserver_unreachable(exc):
             logger.warning("lxserver 播放解析内部故障: %s", exc)
@@ -1552,6 +1580,12 @@ def _describe_source_snapshot(sources: list[dict]) -> dict:
             "error": redact(str(s.get("error") or "")),
             "initialized": status == "success",
             "platforms": _source_supported_platforms(s),
+            "runtime_id": str(s.get("runtime_id") or ""),
+            "process_state": str(s.get("process_state") or ""),
+            "resource_usage": (
+                dict(s.get("resource_usage"))
+                if isinstance(s.get("resource_usage"), dict) else None
+            ),
         })
     ready = sum(s["initialized"] for s in active_sources)
     failed = sum(s["status"] == "failed" for s in active_sources)
@@ -1905,11 +1939,17 @@ async def _migrate_persisted_sources():
 async def lifespan(app: FastAPI):
     # 共享一个全局 AsyncClient 用于探活和下载
     app.state.client = httpx.AsyncClient(timeout=10.0, follow_redirects=True)
+    await SOURCE_RUNTIME.start()
     migration_task = asyncio.create_task(_bootstrap_migration())
-    yield
-    migration_task.cancel()
-    await app.state.client.aclose()
-    await LXSERVER.close()
+    try:
+        yield
+    finally:
+        migration_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await migration_task
+        await SOURCE_RUNTIME.close()
+        await app.state.client.aclose()
+        await LXSERVER.close()
 
 
 app = FastAPI(title="fnmusic-lxmusic", version=SERVICE_VERSION, lifespan=lifespan)
@@ -1960,18 +2000,33 @@ def _err(msg: str, code: int = 404) -> JSONResponse:
 async def healthz():
     # 两个底层请求并发且有总预算；状态与能力复用同一份源列表。
     error = ""
+    source_error = ""
     sources: list[dict] = []
     try:
         async with asyncio.timeout(HEALTH_SNAPSHOT_TIMEOUT):
-            alive, sources = await asyncio.gather(LXSERVER.is_alive(), LXSERVER.list_custom_sources())
-        if not alive:
-            error = "lxserver unreachable"
+            alive = await LXSERVER.is_alive()
     except Exception as exc:
+        alive = False
         error = _source_query_error(exc)
-    if error:
-        user_src = {"state": "unavailable", "initialized": False, "last_error": error}
+    try:
+        async with asyncio.timeout(HEALTH_SNAPSHOT_TIMEOUT):
+            sources = await LXSERVER.list_custom_sources()
+    except Exception as exc:
+        source_error = _source_query_error(exc)
+        if not error:
+            error = source_error
+    if not alive:
+        error = error or "lxserver unreachable"
+    if source_error and not sources:
+        user_src = {"state": "unavailable", "initialized": False, "last_error": source_error}
     else:
         user_src = _describe_source_snapshot(sources)
+        if error:
+            user_src["metadata_error"] = error
+            prior = str(user_src.get("last_error") or "").strip()
+            user_src["last_error"] = "; ".join(
+                part for part in (prior, error) if part
+            )
     result = {
         "ok": not bool(error),
         "service": "fnmusic-lxmusic",
@@ -2058,6 +2113,219 @@ async def search_tracks(
     if isinstance(gate_res, Exception):
         return _err(f"search failed: {gate_res}", 500)
     return gate_res
+
+
+def _catalog_sources(raw: str = "") -> list[str]:
+    wanted = [normalize_source(value) for value in str(raw or "").split(",") if value.strip()]
+    if not wanted:
+        wanted = [normalize_source(value) for value in CONF["sources"]]
+    return [value for value in dict.fromkeys(wanted) if value in ("tx", "wy")]
+
+
+async def _catalog_cached(key: tuple, loader):
+    now = time.monotonic()
+    entry = _CATALOG_CACHE.get(key)
+    if entry is not None and now < entry.get("expires", 0.0):
+        return entry["value"]
+    task = _CATALOG_INFLIGHT.get(key)
+    if task is None:
+        task = asyncio.create_task(loader())
+        _CATALOG_INFLIGHT[key] = task
+    try:
+        value = await asyncio.shield(task)
+    finally:
+        if task.done() and _CATALOG_INFLIGHT.get(key) is task:
+            _CATALOG_INFLIGHT.pop(key, None)
+    ttl = _CATALOG_CACHE_TTL_S if value else _CATALOG_CACHE_ERR_TTL_S
+    _CATALOG_CACHE[key] = {"value": value, "expires": time.monotonic() + ttl}
+    while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX:
+        _CATALOG_CACHE.pop(next(iter(_CATALOG_CACHE)))
+    return value
+
+
+async def _artist_songs_cached(source: str, artist_id: str, order: str) -> dict:
+    key = ("artist-tracks", source, artist_id, order)
+
+    async def load():
+        rows = await LXSERVER.get_artist_songs(source, artist_id, order)
+        items = []
+        for raw in rows:
+            if not isinstance(raw, dict) or not (raw.get("songmid") or raw.get("id")):
+                continue
+            item = map_lxserver_song(raw, fallback_source=source)
+            LXSERVER.cache_song_info(item["id"], raw)
+            _cache_put(item)
+            items.append(item)
+        complete = len(items) == len(rows) and (not rows or len(rows) % 100 != 0)
+        return {"items": items, "complete": complete}
+
+    return await _catalog_cached(key, load)
+
+
+async def _album_songs_cached(source: str, album_id: str) -> dict:
+    key = ("album-tracks", source, album_id)
+
+    async def load():
+        data = await LXSERVER.get_album_songs(source, album_id)
+        items = []
+        for raw in data.get("list") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = map_lxserver_song(raw, fallback_source=source)
+            LXSERVER.cache_song_info(item["id"], raw)
+            _cache_put(item)
+            items.append(item)
+        return {
+            "items": items,
+            "album": {
+                "id": album_id,
+                "name": str(data.get("name") or ""),
+                "artist_id": str(data.get("artistId") or ""),
+                "artist": str(data.get("artistName") or ""),
+                "cover_url": str(data.get("picUrl") or data.get("img") or ""),
+                "publish_time": data.get("publishTime") or "",
+                "description": str(data.get("desc") or ""),
+            },
+        }
+
+    return await _catalog_cached(key, load)
+
+
+@app.get("/api/v1/catalog/search")
+async def catalog_search(
+    kind: str = Query("artist", pattern="^(artist|album)$"),
+    keyword: str = Query("", alias="keyword"),
+    q: str = Query("", alias="q"),
+    sources: str = Query(""),
+    limit: int = Query(16, ge=1, le=50),
+    page: int = Query(1, ge=1),
+):
+    """内部歌手/专辑搜索；只覆盖 lxserver 原生支持的 tx/wy。"""
+    kw = (keyword or q or "").strip()
+    wanted = _catalog_sources(sources)
+    if not kw or not wanted:
+        return {"ok": True, "items": [], "errors": {}, "sources": wanted, "total": 0}
+
+    async def one(src: str):
+        try:
+            data = await LXSERVER.search_catalog(kw, kind, src, page=page, limit=limit)
+            rows = data.get("list") or []
+            normalize = normalize_catalog_artist if kind == "artist" else normalize_catalog_album
+            items = [item for row in rows if isinstance(row, dict)
+                     for item in [normalize(row, src)] if item]
+            return src, items, int(data.get("total") or len(items)), None
+        except Exception as exc:
+            return src, [], 0, exc
+
+    results = await asyncio.gather(*(one(src) for src in wanted))
+    items: list[dict] = []
+    errors: dict[str, str] = {}
+    total = 0
+    for _src, rows, part_total, error in results:
+        if isinstance(error, Exception):
+            errors[_src] = str(error)
+            continue
+        total += part_total
+        items.extend(rows)
+    return {"ok": True, "items": items, "errors": errors, "sources": wanted,
+            "total": max(total, len(items))}
+
+
+@app.get("/api/v1/catalog/artist")
+async def catalog_artist(
+    source: str = Query(...),
+    id: str = Query(..., alias="id"),
+):
+    src = normalize_source(source)
+    if src not in ("tx", "wy") or not id:
+        return _err("unsupported catalog source or artist id", 400)
+    try:
+        data = await LXSERVER.get_artist_detail(src, id)
+    except Exception as exc:
+        return _err(f"artist detail failed: {exc}", 502)
+    artist = normalize_catalog_artist(
+        {"id": id, **data, "name": data.get("name"), "picUrl": data.get("avatar"),
+         "musicSize": data.get("musicSize"), "albumSize": data.get("albumSize")},
+        src,
+    )
+    if not artist:
+        return _err("artist detail invalid", 502)
+    artist["desc"] = str(data.get("desc") or "")
+    return {"ok": True, "artist": artist}
+
+
+@app.get("/api/v1/catalog/artist/tracks")
+async def catalog_artist_tracks(
+    source: str = Query(...),
+    id: str = Query(..., alias="id"),
+    order: str = Query("hot"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=200),
+):
+    src = normalize_source(source)
+    if src not in ("tx", "wy") or not id:
+        return _err("unsupported catalog source or artist id", 400)
+    try:
+        catalog = await _artist_songs_cached(src, id, "time" if order == "time" else "hot")
+    except Exception as exc:
+        return _err(f"artist songs failed: {exc}", 502)
+    start = (page - 1) * limit
+    items = catalog["items"]
+    return {"ok": True, "items": items[start:start + limit], "total": len(items),
+            "complete": catalog["complete"]}
+
+
+@app.get("/api/v1/catalog/artist/albums")
+async def catalog_artist_albums(
+    source: str = Query(...),
+    id: str = Query(..., alias="id"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(50, ge=1, le=100),
+):
+    src = normalize_source(source)
+    if src not in ("tx", "wy") or not id:
+        return _err("unsupported catalog source or artist id", 400)
+    # lxserver 2.2.0 只接受页码，每页固定 50 张。先按原始位置取交集，
+    # 再归一结果，避免页长不同时跳过专辑或因坏数据移动分页边界。
+    native_size = 50
+    start = (page - 1) * limit
+    end = start + limit
+    items = []
+    total = 0
+    total_known = False
+    try:
+        async with asyncio.timeout(13.0):
+            for native_page in range(start // native_size + 1, (end - 1) // native_size + 2):
+                data = await LXSERVER.get_artist_albums(src, id, page=native_page)
+                rows = data["list"]
+                native_start = (native_page - 1) * native_size
+                reported_total = int(data.get("total") or 0)
+                total = reported_total or (native_start + len(rows) if rows else total)
+                total_known = (reported_total >= native_start + len(rows) and reported_total > 0
+                               or len(rows) < native_size and (bool(rows) or native_page == 1))
+                window = rows[max(start - native_start, 0):min(end - native_start, native_size)]
+                items.extend(item for row in window if isinstance(row, dict)
+                             for item in [normalize_catalog_album(row, src)] if item)
+                if len(rows) < native_size or (reported_total and native_start + native_size >= reported_total):
+                    break
+    except Exception as exc:
+        return _err(f"artist albums failed: {exc}", 502)
+    return {"ok": True, "items": items, "total": total, "total_known": total_known}
+
+
+@app.get("/api/v1/catalog/album")
+async def catalog_album(
+    source: str = Query(...),
+    id: str = Query(..., alias="id"),
+):
+    src = normalize_source(source)
+    if src not in ("tx", "wy") or not id:
+        return _err("unsupported catalog source or album id", 400)
+    try:
+        data = await _album_songs_cached(src, id)
+    except Exception as exc:
+        return _err(f"album songs failed: {exc}", 502)
+    return {"ok": True, "album": data["album"], "items": data["items"], "total": len(data["items"])}
 
 
 # 免登录榜单目标：平台 -> (榜单名, bangid 内置回退值)。
@@ -2186,6 +2454,7 @@ async def public_playlists(
     page: int = Query(1, ge=1, le=10000),
     limit: int = Query(30, ge=1, le=50),
     cursor: str = Query(""),
+    timeout_s: float | None = Query(None),
 ):
     src = _public_source(source)
     if channel == "charts":
@@ -2194,7 +2463,11 @@ async def public_playlists(
         return {"ok": True, "items": [it for it in items if it["id"]], "total": len(items), "has_more": False}
     if channel == "search":
         # lxserver 原生歌单搜索：SDK 固定页大小（默认 20），limit 不透传
-        data = await LXSERVER.get_song_list_search(src, keyword, page)
+        budget = timeout_s if isinstance(timeout_s, (int, float)) and timeout_s > 0 else None
+        if budget is None:
+            data = await LXSERVER.get_song_list_search(src, keyword, page)
+        else:
+            data = await LXSERVER.get_song_list_search(src, keyword, page, timeout=float(budget))
         raw_items = data.get("list") or []
         items = [LXSERVER.normalize_public_playlist(row, src) for row in raw_items if isinstance(row, dict)]
         try:
@@ -2244,8 +2517,24 @@ async def public_playlist_tracks(
     source: str = Query(...),
     kind: str = Query("playlist", pattern="^(playlist|chart)$"),
 ):
-    async with asyncio.timeout(60):
-        return await _public_playlist_tracks(playlist_id, source, kind)
+    started = time.monotonic()
+    result = "error"
+    tracks = 0
+    try:
+        async with asyncio.timeout(60):
+            payload = await _public_playlist_tracks(playlist_id, source, kind)
+        result = "ok"
+        tracks = len(payload.get("data") or [])
+        return payload
+    except ValueError:
+        # 来源不支持：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：曲目请求的来源、类型、耗时与结果，供代理侧排查榜单加载慢或失败。
+        fn_diag(logger, "public_tracks", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, tracks=tracks)
 
 
 async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
@@ -2305,8 +2594,68 @@ async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
     return {"ok": True, "data": items[:1000], "total": len(items), "truncated": truncated}
 
 
-@app.get("/api/v1/public-playlists/{playlist_id}")
-async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+# 公共榜单封面：lxserver 的榜单列表接口只返回 id/name/bangid，榜单摘要本身没有
+# 封面地址。封面改为取榜单第一页里第一首带专辑封面的歌曲，结果缓存 30 分钟。
+# 失败后该平台进入 120 秒冷却，冷却期内的封面请求不再访问 lxserver，
+# 避免 lxserver 不可用时反复占用该平台的请求锁。
+_CHART_COVER_TTL_S = 30 * 60.0
+_CHART_COVER_COOLDOWN_S = 120.0
+_CHART_COVER_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_CHART_COVER_COOLDOWN: dict[str, float] = {}
+
+
+async def chart_cover(source: str, board_id: str) -> str:
+    """榜单封面地址：榜单第一页里第一首带专辑封面的歌曲封面，没有则返回空串。
+
+    上游失败时抛出异常，并让该平台进入冷却。"""
+    key = (source, board_id)
+    hit = _CHART_COVER_CACHE.get(key)
+    if hit and time.monotonic() < hit[1]:
+        return hit[0]
+    if time.monotonic() < _CHART_COVER_COOLDOWN.get(source, 0.0):
+        return ""
+    try:
+        async with asyncio.timeout(20):
+            rows = await LXSERVER.get_leaderboard_list(source, board_id, page=1, strict=True)
+    except Exception:
+        _CHART_COVER_COOLDOWN[source] = time.monotonic() + _CHART_COVER_COOLDOWN_S
+        raise
+    cover = ""
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and str(row.get("cover_url") or "").strip():
+            cover = str(row["cover_url"]).strip()
+            break
+    _CHART_COVER_CACHE[key] = (cover, time.monotonic() + _CHART_COVER_TTL_S)
+    return cover
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}/cover")
+async def public_playlist_cover(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    """公共歌单封面地址。榜单返回第一首带封面歌曲的专辑图；普通歌单的封面随摘要
+    下发，这里返回空地址。上游失败返回 502，不回显上游正文。"""
+    started = time.monotonic()
+    raw_id = urllib.parse.unquote(playlist_id)
+    src = _public_source(source)
+    result = "not_chart"
+    error = ""
+    try:
+        if kind == "chart":
+            cover = await chart_cover(src, raw_id)
+            result = "hit" if cover else "empty"
+            return {"ok": True, "data": {"cover_url": cover}}
+        return {"ok": True, "data": {"cover_url": ""}}
+    except Exception as exc:
+        result = "error"
+        error = type(exc).__name__
+        return JSONResponse(status_code=502, content={"ok": False, "error": "chart cover unavailable"})
+    finally:
+        # 诊断：封面请求的来源、榜单 id、耗时与结果，供代理侧排查榜单封面取不到的原因。
+        fn_diag(logger, "public_cover", source=src, kind=kind, id=raw_id[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, exc=error or "-")
+
+
+async def _public_playlist_summary(playlist_id: str, source: str, kind: str) -> dict:
+    """公共歌单摘要：榜单取榜单列表里的条目，普通歌单取歌单详情。"""
     src = _public_source(source)
     raw_id = urllib.parse.unquote(playlist_id)
     if kind == "chart":
@@ -2324,6 +2673,25 @@ async def public_playlist(playlist_id: str, source: str = Query(...), kind: str 
     if not summary["name"]:
         summary["name"] = raw_id
     return {"ok": True, "data": summary}
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}")
+async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    started = time.monotonic()
+    result = "error"
+    try:
+        payload = await _public_playlist_summary(playlist_id, source, kind)
+        result = "ok"
+        return payload
+    except ValueError:
+        # 来源不支持或榜单 id 不在榜单列表里：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：摘要请求的来源、类型、耗时与结果，供代理侧排查卡片缺失或加载慢。
+        fn_diag(logger, "public_summary", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result)
 
 
 def _meta_query(title: str, artist: str, album: str, duration: float, cover: str) -> dict:
@@ -2533,6 +2901,7 @@ class SourceBody(BaseModel):
     script: str = ""
     enabled: bool = True  # false 表示停用该源（多源叠加语义下的取消激活）
     timeout_s: float | None = Field(default=None, gt=0, le=55, allow_inf_nan=False)
+    quick: bool = False  # true 表示快速门禁校验（仅语法/平台解析，跳过耗时抽样）
 
 
 class ReorderBody(BaseModel):
@@ -2695,8 +3064,9 @@ async def source_verify(body: SourceBody):
         return _err("url 必须以 http:// 、https:// 或 file:// 开头", 400)
     try:
         # asyncio.timeout 保持同一任务执行 verify_url，避免子任务身份破坏管理锁重入。
-        async with asyncio.timeout(120.0):
-            report = await verify_url(url)
+        timeout_budget = 30.0 if body.quick else 120.0
+        async with asyncio.timeout(timeout_budget):
+            report = await verify_url(url, quick=body.quick)
     except SourceOperationBusy:
         raise
     except asyncio.TimeoutError:
@@ -2795,14 +3165,17 @@ async def _find_lxserver_source(*, by_id: str = "", by_name: str = "", by_url: s
 async def source_upload(body: UploadBody):
     """落盘并导入上传的自定义源脚本。
 
-    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录；同一脚本重复上传时
-    lxserver 报"已存在"，此时复用已有源（多源列表场景下再次添加同名脚本是正常操作）。
+    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录。同 ID 已存在时：
+    内容相同则复用已有源（多源列表场景下再次添加同名脚本是正常操作）；内容不同
+    则就地更新为新版本（启用中的源随即切到新进程），响应带 replaced/previous_version。
+    不支持替换的客户端仍报"已存在"，此时回退复用已有源。
     """
     # 提取脚本头部元数据（lxserver 返回的 metadata 为准，此处作兜底与匹配用）
     name = _parse_script_head_meta(body.script).get("name") or body.filename
 
     try:
-        res = await LXSERVER.upload_custom_source(body.filename, body.script)
+        res = await LXSERVER.upload_custom_source(
+            body.filename, body.script, replace_existing=True)
     except Exception as exc:
         if isinstance(exc, UnsafeVmRequired):
             return _unsafe_vm_response(exc)
@@ -2845,19 +3218,26 @@ async def source_upload(body: UploadBody):
     source_id = str(res.get("id") or "") or name
     meta = res.get("metadata") or {}
     path = _lx_source_fs_path(source_id)
-    # 同名脚本重新上传可能被 lxserver 覆盖（换接口/密钥），已缓存直链不再可信
+    replaced = bool(res.get("replaced"))
+    # 同名脚本重新上传会覆盖旧内容（换接口/密钥），已缓存直链不再可信
     _url_cache_reset()
-    return {
-        "ok": True,
-        "data": {
-            "path": path,
-            "url": f"file://{path}",
-            "meta": {
-                "name": meta.get("name") or name,
-                "version": meta.get("version") or "1.0.0",
-            },
+    if replaced:
+        # 脚本已换，旧脚本累积的失败熔断状态不再适用
+        _CHAIN_HEALTH.clear()
+    data = {
+        "path": path,
+        "url": f"file://{path}",
+        "meta": {
+            "name": meta.get("name") or name,
+            "version": meta.get("version") or "1.0.0",
         },
     }
+    if replaced:
+        data["replaced"] = True
+        data["previous_version"] = str(res.get("previousVersion") or "")
+        # 替换前该源处于启用状态时，新脚本已成为当前运行进程
+        data["running"] = bool(res.get("running"))
+    return {"ok": True, "data": data}
 
 
 @app.post("/api/v1/source")

@@ -1,10 +1,13 @@
 # fnmusic-sources 统一镜像：musicdl + musicbox + lxmusic + webui 四进程（supervisor 管理，按需启动）
 # 基础镜像引用可由 build args 覆盖（默认官方源；国内网络自动回退见根目录 ensure_base_image.sh）
 ARG BASE_IMAGE=python:3.13-slim
-FROM ${BASE_IMAGE}
+FROM ${BASE_IMAGE} AS runtime-base
 
 ARG PIP_INDEX_URL=https://mirrors.tencent.com/pypi/simple/
 ARG APT_MIRROR="https://mirrors.tencent.com"
+ARG NODE_VERSION=v24.19.0
+ARG NODE_DIST_MIRROR="https://nodejs.org/dist"
+ARG FFMPEG_MIRROR="https://ghfast.top"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -19,7 +22,17 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /srv
 
-# nodejs（洛雪自定义源 Node 沙箱，trixie 自带 20.x）/ ffmpeg（musicdl 转封装）/ supervisor
+# 静态 ffmpeg 的版本与 sha256 锁定文件（构建层内校验后删除，不留在最终镜像）
+COPY container/ffmpeg.version /srv/ffmpeg.version
+
+# Node 在 pip 层之后从官方发行包安装固定版本，并在同层校验完整版本号。24.19.0 与
+# musicdl 依赖 nodejs-wheel 所带的 Node 同版（lxserver v2.2.1 要求 >=22.13.0）：
+# pip 层先卸载 nodejs-wheel，官方 Node 最后安装，运行时只剩这一个 Node，
+# 版本与升级前实际运行的一致。
+# ffmpeg 只用于 musicdl 解码探针：改用锁定 sha256 的静态单文件（ffmpeg-static b6.1.1，
+# 内含 FFmpeg 7.0.2），不装 Debian ffmpeg（它会连带 LLVM/Mesa，压缩后多占 100MB 以上）；
+# 所有下载源都失败才回退发行版包。
+# supervisor 仍走发行版包。
 # apt 源默认国内镜像（与 pip 同策略，APT_MIRROR 可覆盖），仅在本构建层内临时替换。
 # 构建容器无法复用"指向本机"的宿主 DNS（Docker 会剔除 127.x 并回退 8.8.8.8，国内不可达），
 # 因此不探测、始终把国内可达的公共 DNS 写到最前（写入失败不中断）；apt-get update
@@ -62,15 +75,61 @@ RUN set -eu; \
         echo "ERROR: 可在 Docker daemon.json 配置 \"dns\": [\"223.5.5.5\"] 并重启 Docker 后重试。" >&2; \
         exit 1; \
     fi; \
-    apt-get install -y --no-install-recommends nodejs ffmpeg supervisor ca-certificates unzip curl; \
+    apt-get install -y --no-install-recommends supervisor ca-certificates unzip curl xz-utils; \
+    . /srv/ffmpeg.version; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) ffmpeg_arch="x64"; ffmpeg_sha="${FFMPEG_SHA256_X64}" ;; \
+        arm64) ffmpeg_arch="arm64"; ffmpeg_sha="${FFMPEG_SHA256_ARM64}" ;; \
+        *) echo "ERROR: 不支持的 ffmpeg 架构 $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    if [ -z "${APT_MIRROR:-}" ]; then \
+        _chain="\"\" ${FFMPEG_MIRROR} https://gh-proxy.com"; \
+    else \
+        _chain="${FFMPEG_MIRROR} https://gh-proxy.com https://github.moeyy.xyz \"\""; \
+    fi; \
+    FFMPEG_OK=0; \
+    for mirror in ${_chain}; do \
+        if [ "${mirror}" = "\"\"" ] || [ -z "${mirror}" ]; then \
+            URL="https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}"; \
+        else \
+            URL="${mirror}/https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}"; \
+        fi; \
+        echo "[INFO] 尝试从 ${URL} 下载静态 ffmpeg ${FFMPEG_TAG}..."; \
+        if curl -fSL --connect-timeout 10 --max-time 300 "${URL}/ffmpeg-linux-${ffmpeg_arch}.gz" -o /tmp/ffmpeg.gz \
+            && curl -fSL --connect-timeout 10 --max-time 60 "${URL}/linux-${ffmpeg_arch}.LICENSE" -o /tmp/ffmpeg.LICENSE \
+            && [ "$(sha256sum /tmp/ffmpeg.gz | awk '{print $1}')" = "${ffmpeg_sha}" ] \
+            && [ "$(sha256sum /tmp/ffmpeg.LICENSE | awk '{print $1}')" = "${FFMPEG_LICENSE_SHA256}" ]; then \
+            FFMPEG_OK=1; \
+            break; \
+        fi; \
+        rm -f /tmp/ffmpeg.gz /tmp/ffmpeg.LICENSE; \
+    done; \
+    if [ "${FFMPEG_OK}" -eq 1 ]; then \
+        gunzip -c /tmp/ffmpeg.gz > /usr/local/bin/ffmpeg; \
+        chmod 0755 /usr/local/bin/ffmpeg; \
+        mkdir -p /usr/local/share/licenses/ffmpeg-static; \
+        mv /tmp/ffmpeg.LICENSE /usr/local/share/licenses/ffmpeg-static/LICENSE; \
+        rm -f /tmp/ffmpeg.gz /srv/ffmpeg.version; \
+        /usr/local/bin/ffmpeg -version | head -n 1 | grep -q "^ffmpeg version ${FFMPEG_VERSION}" \
+            || { echo "ERROR: 静态 ffmpeg 版本与锁定值 ${FFMPEG_VERSION} 不符" >&2; exit 1; }; \
+        /usr/local/bin/ffmpeg -version | head -n 1; \
+    else \
+        echo "[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败，回退 Debian ffmpeg 包（镜像会增大约 120MB）" >&2; \
+        rm -f /srv/ffmpeg.version; \
+        apt-get install -y --no-install-recommends ffmpeg; \
+        ffmpeg -version | head -n 1; \
+    fi; \
     if [ -n "${APT_MIRROR}" ]; then swap_apt_host "${APT_MIRROR}" 'http://deb.debian.org'; fi; \
     rm -rf /var/lib/apt/lists/*
 
 # 四个服务的 Python 依赖并集（各自 requirements 独立演进，镜像统一安装）
 # 构建容器 DNS 失败自愈同 apt 步骤（resolv.conf 改写不跨 RUN 层持久，需每步自带）；
 # 镜像源安装失败自动回退官方 PyPI 重试
+# musicdl 声明的 av（PyAV，只有它的下载/转封装路径用到）与 nodejs-wheel（第二个
+# Node，其启动器会覆盖 /usr/local/bin/node）本项目都不使用——只用 MusicClient 搜索。
+# 安装后在同一层卸载，三者不落盘并断言确实不在。pip 卸载 nodejs-wheel 会连带删掉
+# 被它覆盖的 /usr/local/bin/node（2026-12-01 实测），所以官方 Node 必须在本层之后装。
 COPY musicdl-service/requirements.txt /srv/req.musicdl
-COPY musicbox-service/requirements.txt /srv/req.musicbox
 COPY lxmusic-service/requirements.txt /srv/req.lxmusic
 COPY webui-service/requirements.txt /srv/req.webui
 RUN set -eu; \
@@ -82,22 +141,58 @@ RUN set -eu; \
         cat /tmp/resolv.fnmusic > /etc/resolv.conf 2>/dev/null || true; \
     }; \
     fix_dns; \
-    pip install --no-cache-dir -r /srv/req.musicdl -r /srv/req.musicbox -r /srv/req.lxmusic -r /srv/req.webui \
+    pip install --no-cache-dir -r /srv/req.musicdl -r /srv/req.lxmusic -r /srv/req.webui \
     || { echo "[WARN] pip 镜像源（${PIP_INDEX_URL}）安装失败，回退官方 PyPI 重试..." >&2; \
          pip install --no-cache-dir -i https://pypi.org/simple \
-            -r /srv/req.musicdl -r /srv/req.musicbox -r /srv/req.lxmusic -r /srv/req.webui; } \
+            -r /srv/req.musicdl -r /srv/req.lxmusic -r /srv/req.webui; } \
+    && pip uninstall -y av nodejs-wheel nodejs-wheel-binaries >/dev/null \
+    && python -c 'import importlib.util as u, sys; left = [n for n in ("av", "nodejs_wheel") if u.find_spec(n) is not None]; sys.exit(f"卸载后仍在镜像中: {left}" if left else 0)' \
     && rm -f /srv/req.*
+
+# Node 发行包同时校验官方 SHASUMS256；镜像仅改变下载源，不改变被校验的文件名。
+# 必须排在 pip 层之后（原因见上）：官方 Node 最后安装，并断言 /usr/local/bin/node
+# 是官方 ELF 二进制而不是 pip 启动器、完整版本号等于锁定值。
+RUN set -eu; \
+    case "$(dpkg --print-architecture)" in \
+        amd64) node_arch="x64" ;; \
+        arm64) node_arch="arm64" ;; \
+        *) echo "ERROR: 不支持的 Node 架构 $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac; \
+    node_file="node-${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+    for mirror in "${NODE_DIST_MIRROR}" "https://npmmirror.com/mirrors/node"; do \
+        base="${mirror%/}/${NODE_VERSION}"; \
+        if curl -fSL --connect-timeout 15 --max-time 300 "${base}/${node_file}" -o "/tmp/${node_file}" \
+            && curl -fSL --connect-timeout 15 --max-time 60 "${base}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; then \
+            break; \
+        fi; \
+    done; \
+    test -s "/tmp/${node_file}" && test -s /tmp/SHASUMS256.txt; \
+    (cd /tmp && grep "  ${node_file}\$" SHASUMS256.txt | sha256sum -c -); \
+    tar -xJf "/tmp/${node_file}" -C /usr/local --strip-components=1; \
+    [ "$(head -c 4 /usr/local/bin/node | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] \
+        || { echo "ERROR: /usr/local/bin/node 不是官方二进制（被 pip 启动器覆盖）" >&2; exit 1; }; \
+    node -e 'const want = "'"${NODE_VERSION}"'"; if (process.version !== want) { console.error(`Node ${process.version} != ${want}`); process.exit(1); }'; \
+    node --version; \
+    npm --version; \
+    rm -rf "/tmp/${node_file}" /tmp/SHASUMS256.txt /root/.npm \
+        /usr/local/include/node /usr/local/share/doc/node \
+        /usr/local/share/man/man1/node.1 \
+        /usr/local/CHANGELOG.md /usr/local/README.md; \
+    npm cache clean --force
 
 RUN groupadd -g 1000 appuser \
     && useradd -m -u 1000 -g 1000 appuser \
-    && mkdir -p /data/cache /data/config /data/lxmusic /data/lxserver /data/logs \
+    && mkdir -p /data/cache /data/config /data/lxmusic /data/lxserver /data/lxserver-meta /data/logs \
     && chown -R appuser:appuser /data
 
-# lxserver 预编译包引入：构建上下文优先（预置离线 zip）+ 多镜像加速回退链
+# 洛雪发行包只留在准备阶段。最终镜像只复制解压后的运行目录，
+# 避免 ZIP 和原生模块压缩包留在镜像层里。
+FROM runtime-base AS lx-prepare
+
+# 构建上下文优先（预置离线 zip）+ 多镜像加速回退链
 ARG LXSERVER_MIRROR="https://ghfast.top"
 COPY container/lxserver.version /srv/lxserver.version
 COPY container/lxserver-artifact/ /srv/lxserver-artifact/
-COPY container/lxserver_compat.py /srv/lxserver_compat.py
 COPY container/ensure_lxserver_native.sh /usr/local/bin/ensure-lxserver-native
 RUN set -eu; \
     . /srv/lxserver.version; \
@@ -138,37 +233,56 @@ RUN set -eu; \
     else \
         cp -a /srv/lxserver-tmp/. /srv/lxserver/; \
     fi; \
-    if [ -f /srv/lxserver/server/server.js ]; then \
-        sed -i 's/const result = await musicSdk\[source\]\.getLyric(songInfo);/const _res = musicSdk[source].getLyric(songInfo); const result = await (_res \&\& _res.promise ? _res.promise : _res);/g' /srv/lxserver/server/server.js; \
-    fi; \
-    if [ -f /srv/lxserver/server/server/userApi.js ]; then \
-        python3 /srv/lxserver_compat.py /srv/lxserver/server/server/userApi.js; \
-    fi; \
+    test -f /srv/lxserver/server/server/sources/userApi.js; \
+    node -e 'const u=require("/srv/lxserver/server/server/sources/userApi.js"); if (typeof u.loadUserApi !== "function" || typeof u.extractMetadata !== "function") process.exit(1)'; \
     chmod 0755 /usr/local/bin/ensure-lxserver-native; \
     /usr/local/bin/ensure-lxserver-native \
         --artifact-dir /srv/lxserver-artifact \
         --lxserver-dir /srv/lxserver \
         --version-file /srv/lxserver.version; \
-    rm -rf /srv/lxserver-tmp /srv/lxserver-artifact /srv/lxserver_compat.py; \
+    rm -rf /srv/lxserver-tmp /srv/lxserver-artifact; \
     chown -R appuser:appuser /srv/lxserver
 
+FROM runtime-base
+
+COPY --from=lx-prepare --chown=appuser:appuser /srv/lxserver /srv/lxserver
+
+# netease-service npm 依赖
+COPY --chown=appuser:appuser netease-service/package.json netease-service/package-lock.json /srv/netease-service/
+RUN set -eu; \
+    cd /srv/netease-service; \
+    npm ci --omit=dev --ignore-scripts; \
+    npm cache clean --force; \
+    rm -rf /root/.npm /tmp/npm-* /home/appuser/.npm; \
+    chown -R appuser:appuser /srv/netease-service
+COPY --chown=appuser:appuser netease-service/service.js netease-service/app.js /srv/netease-service/
+
 # --chown+chmod：镜像权限不依赖构建上下文的 umask/属主
-COPY --chown=appuser:appuser musicdl-service/app.py musicdl-service/hardening.py musicdl-service/search_core.py musicdl-service/worker.py /srv/musicdl-service/
-COPY --chown=appuser:appuser musicbox-service/app.py musicbox-service/runner.py musicbox-service/netease_ext.py musicbox-service/playback.py /srv/musicbox-service/
+COPY --chown=appuser:appuser musicdl-service/app.py musicdl-service/hardening.py musicdl-service/search_core.py musicdl-service/search_engines.py musicdl-service/worker.py /srv/musicdl-service/
 # 音质 + 播放编排新模块随本轮一并分发：
 #   proxy/quality_policy.py        —— A 组（主智能体）共享七档音质策略
 #   lxmusic-service/playback_policy.py —— B 组（洛雪）播放编排
 # 两个文件属其他并行分支，本轮合入前文件可能尚不存在：那时 COPY 会失败，
 # 这是刻意保留的硬失败——不能删掉 COPY 行绕过，否则容器里缺少模块会在
 # 运行期才报 ModuleNotFoundError。集成时请先确认两个文件已落盘。
-COPY --chown=appuser:appuser lxmusic-service/app.py lxmusic-service/lxserver_client.py lxmusic-service/verify_source.py lxmusic-service/playback_policy.py /srv/lxmusic-service/
-COPY --chown=appuser:appuser webui-service/app.py /srv/webui-service/
+COPY --chown=appuser:appuser \
+    lxmusic-service/app.py \
+    lxmusic-service/lxserver_client.py \
+    lxmusic-service/managed_client.py \
+    lxmusic-service/playback_policy.py \
+    lxmusic-service/source_cpu.py \
+    lxmusic-service/source_runtime.py \
+    lxmusic-service/verify_source.py \
+    lxmusic-service/source_worker.cjs \
+    lxmusic-service/lx_vm_bridge.cjs \
+    /srv/lxmusic-service/
+COPY --chown=appuser:appuser webui-service/app.py webui-service/config_jobs.py /srv/webui-service/
 COPY --chown=appuser:appuser webui-service/static/ /srv/webui-service/static/
 # webui/lxmusic/musicbox 复用 proxy 模块（.env 安全合并 + 统一日志 fnlog），必须随镜像分发
-COPY --chown=appuser:appuser proxy/__init__.py proxy/direct_play.py proxy/env_merge.py proxy/fnlog.py proxy/llm_usage.py proxy/media_url.py proxy/publicplaylists.py proxy/quality_policy.py proxy/version.py /srv/proxy/
+COPY --chown=appuser:appuser proxy/__init__.py proxy/direct_play.py proxy/env_merge.py proxy/fnlog.py proxy/llm_usage.py proxy/media_url.py proxy/netease_legacy.py proxy/publicplaylists.py proxy/quality_policy.py proxy/userstorage.py proxy/version.py /srv/proxy/
 COPY --chown=appuser:appuser VERSION RELEASE_CHANNEL /srv/
 RUN chmod 0644 /srv/VERSION /srv/RELEASE_CHANNEL \
-    && find /srv -name "*.py" -exec chmod 0644 {} + \
+    && find /srv -type f \( -name "*.py" -o -name "*.cjs" \) -exec chmod 0644 {} + \
     && mkdir -p /repo \
     && chmod 0755 /repo /data
 

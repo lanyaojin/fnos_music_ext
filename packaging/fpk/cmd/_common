@@ -73,8 +73,9 @@ fnmusic_log_tail_brief() {
 fnmusic_run_logged() {
     # Run a command, appending a timestamped copy of its combined output to
     # FNMUSIC_DURABLE_LOG. The return status is the command's, not tee's.
-    local stamp rc pipefail_on=0
+    local stamp rc pipefail_on=0 start_secs
     stamp="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown-time)"
+    start_secs="${SECONDS}"
     printf '\n===== %s %s =====\n' "${stamp}" "$*" >> "${FNMUSIC_DURABLE_LOG}" 2>/dev/null || true
     if set -o | grep -q 'pipefail[[:space:]]*on'; then
         pipefail_on=1
@@ -85,6 +86,12 @@ fnmusic_run_logged() {
     if [ "${pipefail_on}" -eq 1 ]; then
         set -o pipefail
     fi
+    # 3.0.0+：补记结束时间与总耗时。install.sh 事件 done 之后仍会 exec extend
+    # 接管与验收（2026-11-03 实测尾段可观），只有本行能给出 hook 级完整时长。
+    stamp="$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo unknown-time)"
+    printf '===== %s exit=%s elapsed=%ss %s =====\n' \
+        "${stamp}" "${rc}" "$((SECONDS - start_secs))" "$*" \
+        >> "${FNMUSIC_DURABLE_LOG}" 2>/dev/null || true
     return "${rc}"
 }
 
@@ -107,24 +114,79 @@ fnmusic_cleanup_sources_container() {
     docker rm -f fnmusic-sources >/dev/null 2>&1 || true
 }
 
+fnmusic_env_value() {
+    # Read a single key from ${FNMUSIC_REPO_DIR}/.env using proxy/env_merge.py
+    # without sourcing or evaluating .env contents.
+    # Returns 0 when .env is absent or parsed cleanly; non-zero on read/parse error.
+    local key="${1:-}" env_file
+    [ -n "${key}" ] || return 1
+    [ -n "${FNMUSIC_REPO_DIR:-}" ] || return 0
+    env_file="${FNMUSIC_REPO_DIR}/.env"
+    if [ ! -e "${env_file}" ] && [ ! -L "${env_file}" ]; then
+        return 0
+    fi
+    python3 - "${FNMUSIC_REPO_DIR}" "${key}" <<'PY'
+import pathlib
+import sys
+
+repo_dir, target_key = sys.argv[1], sys.argv[2]
+expected = (pathlib.Path(repo_dir) / "proxy" / "env_merge.py").resolve()
+if not expected.is_file():
+    sys.exit(1)
+
+# 剔除调用方工作目录 ""，防止仓库解析模块缺失时误加载外部副本
+sys.path[:] = [repo_dir] + [p for p in sys.path if p != ""]
+try:
+    import proxy.env_merge as env_merge
+    if pathlib.Path(env_merge.__file__).resolve() != expected:
+        sys.exit(1)
+    pairs, _ = env_merge.parse_env_file(pathlib.Path(repo_dir) / ".env", strict=True)
+except Exception:
+    sys.exit(1)
+
+value = dict(pairs).get(target_key, "")
+sys.stdout.buffer.write(value.encode("utf-8"))
+PY
+}
+
 fnmusic_env_source() {
-    # 0 when the selected audio source recorded in .env matches $1.
-    [ -n "${FNMUSIC_REPO_DIR}" ] && [ -f "${FNMUSIC_REPO_DIR}/.env" ] || return 1
-    local key="$1"
-    grep -q "^${key}=true" "${FNMUSIC_REPO_DIR}/.env" 2>/dev/null
+    # 0 when the selected audio source recorded in .env matches $1;
+    # 1 when missing/disabled; 2 when an existing .env cannot be read or parsed.
+    local key="${1:-}" val rc
+    val="$(fnmusic_env_value "${key}")"
+    rc=$?
+    [ "${rc}" -eq 0 ] || return 2
+    val="$(printf '%s' "${val}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+    case "${val}" in
+        true|1|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 fnmusic_saved_source() {
     # Map the flags written by install.sh back to a --sources value.
-    if fnmusic_env_source FNMUSIC_NETEASE_ENABLED; then echo musicbox
-    elif fnmusic_env_source FNMUSIC_LX_ENABLED; then echo lxmusic
-    elif fnmusic_env_source FNMUSIC_MUSICDL_ENABLED; then echo musicdl
-    else echo ""; fi
+    # Returns non-zero if an existing .env cannot be read or parsed.
+    local rc
+    fnmusic_env_source FNMUSIC_NETEASE_ENABLED
+    rc=$?
+    if [ "${rc}" -eq 0 ]; then echo musicbox; return 0; fi
+    [ "${rc}" -eq 1 ] || return "${rc}"
+
+    fnmusic_env_source FNMUSIC_LX_ENABLED
+    rc=$?
+    if [ "${rc}" -eq 0 ]; then echo lxmusic; return 0; fi
+    [ "${rc}" -eq 1 ] || return "${rc}"
+
+    fnmusic_env_source FNMUSIC_MUSICDL_ENABLED
+    rc=$?
+    if [ "${rc}" -eq 0 ]; then echo musicdl; return 0; fi
+    [ "${rc}" -eq 1 ] || return "${rc}"
+
+    return 0
 }
 
 fnmusic_saved_lx_url() {
-    [ -f "${FNMUSIC_REPO_DIR}/.env" ] || return 0
-    sed -n 's/^LX_SOURCE_URL=//p' "${FNMUSIC_REPO_DIR}/.env" | tail -n1
+    fnmusic_env_value "LX_SOURCE_URL"
 }
 
 fnmusic_data_items() {
@@ -133,7 +195,7 @@ fnmusic_data_items() {
     # 会按 cwd 展开，把不存在于 repo 的文件名传给 tar 导致备份失败。
     local p f rel items=""
     [ -n "${FNMUSIC_REPO_DIR}" ] || return 0
-    for p in ".env" ".env.bak*" "sources-data" "musicbox-data" "musicdl_outputs" \
+    for p in ".env" ".env.bak*" "config" "sources-data" "musicbox-data" "musicdl_outputs" \
              "online_favorites" "online_favorites.json" "play_history" "playlist_tracks" \
              "recommend_cache" "nm_playlists_cache" "public_playlists_cache" "cache" \
              "llm_usage.json" "album_registry.json" "bind_registry.json"; do
